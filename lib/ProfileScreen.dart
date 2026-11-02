@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -39,6 +40,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   bool get _isClient => _role.trim().toLowerCase() == 'client';
 
   bool get _showLocationControls {
+    if (Platform.isIOS) return false;
     final role = _role.trim().toLowerCase();
     return role.isNotEmpty && role != 'client';
   }

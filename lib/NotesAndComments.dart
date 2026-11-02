@@ -5,7 +5,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -151,33 +150,6 @@ class NotesAndCommentsState extends State<NotesAndComments> {
 
   bool _shouldIgnoreLoad(int requestId) => !mounted || requestId != _loadRequestId;
 
-  Future<bool> checkPermissionStatus({required bool forCamera}) async {
-    try {
-      PermissionStatus status;
-      if (forCamera) {
-        status = await Permission.camera.status;
-        if (!status.isGranted) {
-          status = await Permission.camera.request();
-        }
-      } else {
-        status = await Permission.photos.status;
-        if (!status.isGranted) {
-          status = await Permission.photos.request();
-        }
-        if (!status.isGranted && Platform.isAndroid) {
-          final storageStatus = await Permission.storage.status;
-          if (!storageStatus.isGranted) {
-            await Permission.storage.request();
-          }
-          return true;
-        }
-      }
-      return status.isGranted;
-    } catch (e) {
-      return !forCamera && Platform.isAndroid;
-    }
-  }
-
   Future<void> _showImageSourceDialog() async {
     await showDialog(
       context: context,
@@ -229,7 +201,6 @@ class NotesAndCommentsState extends State<NotesAndComments> {
   }
 
   Future<void> _selectPicturesFromGallery() async {
-    if (!await checkPermissionStatus(forCamera: false)) return;
     final picker = ImagePicker();
     final pickedFiles = await picker.pickMultiImage(imageQuality: 85);
     for (var file in pickedFiles) {

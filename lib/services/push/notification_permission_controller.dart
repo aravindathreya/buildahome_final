@@ -9,6 +9,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../app_navigator.dart';
+import '../permission_disclosure.dart';
 import 'notification_permission_policy.dart';
 import 'push_notification_service.dart';
 
@@ -70,15 +71,19 @@ class NotificationPermissionController {
   Future<void> enable() async {
     try {
       final status = await Permission.notification.status;
-      final canAsk = !askedThisSession &&
-          NotificationPermissionPolicy.shouldRequestSystemDialog(
-            permissionStatusName: status.name,
-          ) &&
-          !(Platform.isIOS && status.isDenied);
-      if (canAsk) {
-        askedThisSession = true;
-        await _requestSystemDialog();
+      if (NotificationPermissionPolicy.shouldRequestSystemDialog(
+        permissionStatusName: status.name,
+      )) {
+        final accepted =
+            await showPermissionDisclosure(PermissionDisclosure.notifications);
+        if (!accepted) return;
       }
+      await Permission.notification.request();
+      await FirebaseMessaging.instance.requestPermission(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
     } catch (_) {}
     final enabled = await _notificationsEnabled();
     if (!enabled) {
@@ -118,6 +123,19 @@ class NotificationPermissionController {
         askedThisSession = true;
         await refresh();
         if (bannerVisible.value) unawaited(_showSettingsPromptOnce());
+        return;
+      }
+
+      if (globalNavigatorKey.currentState?.overlay == null) {
+        _missedDialogAttempts++;
+        if (_missedDialogAttempts >= 4) askedThisSession = true;
+        return;
+      }
+      final accepted =
+          await showPermissionDisclosure(PermissionDisclosure.notifications);
+      if (!accepted) {
+        askedThisSession = true;
+        await refresh();
         return;
       }
 

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:geolocator/geolocator.dart';
 
 import '../models/mobile_live_test.dart';
+import 'permission_disclosure.dart';
 
 /// Device location for Mobile Live Test uploads.
 /// Outside the site radius (or if GPS is unavailable), site coordinates are used
@@ -38,6 +39,14 @@ Future<MobileLiveTestLocationResult> ensureMobileLiveTestLocationPermission() as
 
   var permission = await Geolocator.checkPermission();
   if (permission == LocationPermission.denied) {
+    final accepted =
+        await showPermissionDisclosure(PermissionDisclosure.location);
+    if (!accepted) {
+      return const MobileLiveTestLocationResult(
+        ok: false,
+        error: 'Location permission is required to continue this task.',
+      );
+    }
     permission = await Geolocator.requestPermission();
   }
 

@@ -81,6 +81,9 @@ class LoginScreenNewState extends State<LoginScreenNew>
   Widget? _preloadedDestination;
   final GlobalKey _destinationKey = GlobalKey();
   Completer<void>? _destinationReady;
+  Timer? _splashWatchdog;
+  bool _splashHandoffStarted = false;
+  Object? _startupPrepError;
 
   @override
   void initState() {
@@ -108,6 +111,8 @@ class LoginScreenNewState extends State<LoginScreenNew>
 
   @override
   void dispose() {
+    _splashWatchdog?.cancel();
+    DataProvider().releaseStartupLoads();
     _resendTimer?.cancel();
     _formFadeController.dispose();
     phoneFocusNode.dispose();
@@ -122,6 +127,9 @@ class LoginScreenNewState extends State<LoginScreenNew>
   }
 
   Future<void> _exitSplash() async {
+    // Let home/task fetches start only after the splash can no longer cover
+    // a stalled UI isolate.
+    DataProvider().releaseStartupLoads();
     if (!mounted || !showSplash) return;
     // Cut only — never fade/zoom. Fading lets the destination show through
     // at the top and looks like the splash jumped upward.
@@ -168,7 +176,7 @@ class LoginScreenNewState extends State<LoginScreenNew>
   Future<void> _promotePreloadedDestination() async {
     final destination = _preloadedDestination;
     if (!mounted || destination == null) {
-      ProfilePictureService.startupHandoffInProgress = false;
+      await _revealLoginForm();
       return;
     }
 
@@ -192,7 +200,44 @@ class LoginScreenNewState extends State<LoginScreenNew>
     await PushNotificationService.instance.markAppReady();
   }
 
+  void _armSplashWatchdog() {
+    _splashWatchdog?.cancel();
+    _splashWatchdog = Timer(const Duration(seconds: 8), () {
+      if (!mounted || !showSplash || _splashHandoffStarted) return;
+      debugPrint('[Login] splash watchdog — leaving splash');
+      unawaited(_finishLoggedInSplash());
+    });
+  }
+
+  Future<void> _finishLoggedInSplash() async {
+    if (_splashHandoffStarted || !mounted) return;
+    _splashHandoffStarted = true;
+    _splashWatchdog?.cancel();
+    if (_startupSessionExpired(_startupPrepError)) {
+      if (mounted) {
+        setState(() => _preloadedDestination = null);
+      }
+      await _revealLoginForm();
+      return;
+    }
+    await _promotePreloadedDestination();
+  }
+
   checkIfAlreadyLoggedIn() async {
+    try {
+      await _checkIfAlreadyLoggedIn();
+    } catch (e, stack) {
+      debugPrint('[Login] startup failed, leaving splash: $e\n$stack');
+      _splashWatchdog?.cancel();
+      DataProvider().releaseStartupLoads();
+      if (mounted && showSplash && !_splashHandoffStarted) {
+        _splashHandoffStarted = true;
+        await _revealLoginForm();
+      }
+    }
+  }
+
+  Future<void> _checkIfAlreadyLoggedIn() async {
     if (LoginScreenNew.preferFreshLogin) {
       LoginScreenNew.preferFreshLogin = false;
       // Don't wait on prefs here — AppLogout clears them after navigation.
@@ -224,12 +269,13 @@ class LoginScreenNewState extends State<LoginScreenNew>
 
       final isClient = (role ?? '').trim().toLowerCase() == 'client';
 
-      // Warm caches and mount the real destination under the splash so it
-      // finishes loading before the zoom-out handoff.
-      final prepFuture = Future.wait<void>([
-        ClientGenerationService.instance.ensureLoaded(),
-        DataProvider().initializeData(force: false),
-      ]);
+      // Keep project/task fetches off the UI isolate until the splash can
+      // dismiss. Parsing those payloads here used to freeze "Loading".
+      DataProvider().holdStartupLoads();
+      _armSplashWatchdog();
+
+      // Generation is small. Project and task bodies stay held until handoff.
+      final prepFuture = ClientGenerationService.instance.ensureLoaded();
 
       _destinationReady = Completer<void>();
       final destination = isClient
@@ -244,28 +290,16 @@ class LoginScreenNewState extends State<LoginScreenNew>
       // Missing project, sales SOP, timeline, or generation data must not
       // hold the splash. Those calls keep running after the handoff.
       // A dead session that fails before the handoff still returns to login.
-      Object? prepError;
       unawaited(prepFuture.then<void>((_) {}, onError: (Object e, StackTrace _) {
-        prepError = e;
+        _startupPrepError = e;
         debugPrint('[Login] Home prep failed, continuing past splash: $e');
       }));
       await Future.wait<void>([
         _minSplashFuture,
         _waitForDestinationReady(),
       ]);
-      if (!mounted) {
-        ProfilePictureService.startupHandoffInProgress = false;
-        return;
-      }
-      if (_startupSessionExpired(prepError)) {
-        ProfilePictureService.startupHandoffInProgress = false;
-        if (mounted) {
-          setState(() => _preloadedDestination = null);
-        }
-        await _revealLoginForm();
-        return;
-      }
-      await _promotePreloadedDestination();
+      if (!mounted) return;
+      await _finishLoggedInSplash();
     } else {
       await _minSplashFuture;
       await _revealLoginForm();

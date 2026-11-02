@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'upcoming_sop_projects.dart';
 import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,6 +17,28 @@ class DataProvider {
   static final DataProvider _instance = DataProvider._internal();
   factory DataProvider() => _instance;
   DataProvider._internal();
+
+  /// While set, project/task fetches wait. The launch splash holds this so a
+  /// large `get_tasks` / project payload cannot be parsed on the UI isolate
+  /// before the splash timer is able to fire.
+  Completer<void>? _startupLoadHold;
+
+  void holdStartupLoads() {
+    _startupLoadHold ??= Completer<void>();
+  }
+
+  void releaseStartupLoads() {
+    final hold = _startupLoadHold;
+    if (hold == null) return;
+    _startupLoadHold = null;
+    if (!hold.isCompleted) hold.complete();
+  }
+
+  Future<void> _waitUntilStartupLoadsAllowed() {
+    final hold = _startupLoadHold;
+    if (hold == null) return Future<void>.value();
+    return hold.future;
+  }
 
   // For non-Client users: list of projects
   List<dynamic> projects = [];
@@ -140,6 +164,7 @@ class DataProvider {
 
   // Load projects for non-Client users
   Future<void> loadProjects({bool force = false}) async {
+    await _waitUntilStartupLoadsAllowed();
     if (projectsLoading && !force) return;
 
     SharedPreferences prefs = await SharedPreferences.getInstance();
@@ -190,7 +215,7 @@ class DataProvider {
           .timeout(Duration(seconds: 15));
 
       if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body);
+        final decoded = await _decodeResponseJson(response);
         // Ensure we're getting a list
         if (decoded is List) {
           final split = splitUpcomingSopRows(decoded);
@@ -578,7 +603,7 @@ class DataProvider {
           continue;
         }
 
-        final body = jsonDecode(response.body);
+        final body = await _decodeResponseJson(response);
         if (body is! Map || body['success'] != true) {
           lastError = _timelineErrorMessageFromBody(body);
           continue;
@@ -847,7 +872,7 @@ class DataProvider {
           continue;
         }
 
-        final body = jsonDecode(response.body);
+        final body = await _decodeResponseJson(response);
         if (body is! Map || body['success'] != true) {
           lastError = _timelineErrorMessageFromBody(body);
           continue;
@@ -1968,14 +1993,16 @@ class DataProvider {
       var updatesResponse =
           await http.get(Uri.parse(updatesUrl)).timeout(Duration(seconds: 15));
 
-      if (updatesResponse.statusCode == 200 &&
-          updatesResponse.body.trim() != "No updates") {
-        clientProjectUpdates = jsonDecode(updatesResponse.body);
+      final updatesBytes = updatesResponse.bodyBytes;
+      final noUpdates = updatesResponse.statusCode == 200 &&
+          updatesBytes.length < 64 &&
+          utf8.decode(updatesBytes).trim() == 'No updates';
+      if (updatesResponse.statusCode == 200 && !noUpdates) {
+        clientProjectUpdates = await _decodeResponseJson(updatesResponse);
         lastUpdatesLoad = DateTime.now();
         print(
             '[DataProvider] Successfully loaded ${clientProjectUpdates is List ? clientProjectUpdates.length : 0} updates');
-      } else if (updatesResponse.statusCode == 200 &&
-          updatesResponse.body.trim() == "No updates") {
+      } else if (noUpdates) {
         // API returned "No updates" - set to empty list to indicate data was loaded but is empty
         // For non-Client users, use empty list; for Client users, check SharedPreferences
         if ((currentRole ?? '').trim().toLowerCase() != 'client') {
@@ -2081,6 +2108,7 @@ class DataProvider {
   /// Single Home/boot coordinator. Dedupes overlapping callers (login, Home,
   /// dashboard) and skips a network round-trip when data is still fresh.
   Future<void> openHome({bool force = false}) async {
+    await _waitUntilStartupLoadsAllowed();
     final prefs = await SharedPreferences.getInstance();
     currentRole = prefs.getString('role') ?? currentRole;
     currentUserId =
@@ -2695,6 +2723,7 @@ class DataProvider {
     String? projectId,
     bool applyProjectId = false,
   }) async {
+    await _waitUntilStartupLoadsAllowed();
     final prefs = await SharedPreferences.getInstance();
     currentRole = prefs.getString('role') ?? currentRole;
     currentUserId =
@@ -2765,7 +2794,7 @@ class DataProvider {
         await ApiHttp.get(uri).timeout(const Duration(seconds: 20));
     if (response.statusCode != 200) return;
 
-    final decoded = jsonDecode(response.body);
+    final decoded = await _decodeResponseJson(response);
     List<dynamic> fetched = [];
     if (decoded is Map && decoded['tasks'] is List) {
       fetched = decoded['tasks'];
@@ -2942,6 +2971,21 @@ class DataProvider {
     ClientGenerationService.instance.clearMemory();
   }
 }
+
+/// Bodies larger than this are parsed off the UI isolate. A full task list
+/// decoded on the splash isolate stalls the dismiss timer until Android
+/// kills the process.
+const int _inlineJsonBytes = 32 * 1024;
+
+Future<dynamic> _decodeResponseJson(http.Response response) {
+  final bytes = response.bodyBytes;
+  if (bytes.length <= _inlineJsonBytes) {
+    return Future<dynamic>.value(jsonDecode(utf8.decode(bytes)));
+  }
+  return compute(_decodeJsonBytes, bytes);
+}
+
+dynamic _decodeJsonBytes(Uint8List bytes) => jsonDecode(utf8.decode(bytes));
 
 class _ProjectPercentageDetail {
   final String? percentText;

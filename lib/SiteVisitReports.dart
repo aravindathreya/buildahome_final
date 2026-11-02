@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
@@ -190,44 +189,6 @@ class _SiteVisitReportsScreenState extends State<SiteVisitReportsScreen> with Si
     super.dispose();
   }
 
-  Future<bool> checkPermissionStatus({required bool forCamera}) async {
-    try {
-      PermissionStatus status;
-      if (forCamera) {
-        status = await Permission.camera.status;
-        if (!status.isGranted) {
-          status = await Permission.camera.request();
-        }
-      } else {
-        // For gallery/photos
-        if (Platform.isAndroid) {
-          // On Android 13+ (SDK 33+), use photos permission
-          // For older versions, use storage
-          status = await Permission.photos.status;
-          if (!status.isGranted) {
-            status = await Permission.photos.request();
-          }
-          if (!status.isGranted) {
-            final storageStatus = await Permission.storage.status;
-            if (!storageStatus.isGranted) {
-              await Permission.storage.request();
-            }
-            return true; // Often storage is enough on Android
-          }
-        } else {
-          status = await Permission.photos.status;
-          if (!status.isGranted) {
-            status = await Permission.photos.request();
-          }
-        }
-      }
-      return status.isGranted;
-    } catch (e) {
-      print('[SiteVisitReports] Permission error: $e');
-      return Platform.isAndroid && !forCamera; // Default true for gallery on Android
-    }
-  }
-
   Future<void> _showImageSourceDialog() async {
     await showDialog(
       context: context,
@@ -293,8 +254,6 @@ class _SiteVisitReportsScreenState extends State<SiteVisitReportsScreen> with Si
   }
 
   Future<void> _selectPicturesFromGallery() async {
-    if (!await checkPermissionStatus(forCamera: false)) return;
-    
     final picker = ImagePicker();
     final pickedFiles = await picker.pickMultiImage(
       maxWidth: maxImageWidth.toDouble(),

@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'attendance_service.dart';
+import 'permission_disclosure.dart';
 
 class LocationResult {
   final bool ok;
@@ -86,6 +87,10 @@ class LocationService {
   static const Duration _lastKnownTimeout = Duration(seconds: 2);
   static const Duration _highAccuracyDartTimeout = Duration(seconds: 13);
 
+  /// Avoids re-showing the background disclosure on every resume once the
+  /// user has said "Not now" in this app session.
+  static bool _backgroundDeclinedThisSession = false;
+
   static Future<LocationResult> ensurePermission({
     String actionLabel = 'mark attendance',
   }) async {
@@ -101,6 +106,14 @@ class LocationService {
 
     var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
+      final accepted =
+          await showPermissionDisclosure(PermissionDisclosure.location);
+      if (!accepted) {
+        return const LocationResult(
+          ok: false,
+          error: 'Location permission is required to mark attendance.',
+        );
+      }
       permission = await Geolocator.requestPermission();
     }
 
@@ -127,12 +140,29 @@ class LocationService {
   /// Asks for background ("always") location after when-in-use is granted.
   /// Returns whether background access was granted. When-in-use can still be
   /// used for a manual check-in when this returns false.
+  ///
+  /// iOS never requests this. App Store guideline 2.5.4 does not allow the
+  /// location background mode when its only use is employee tracking.
   static Future<bool> requestBackgroundAccess() async {
+    if (Platform.isIOS) return false;
+
     final current = await ensurePermission();
     if (!current.ok) return false;
 
     var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.always) return true;
+    if (_backgroundDeclinedThisSession) return false;
+
+    final alwaysStatus = await Permission.locationAlways.status;
+    if (alwaysStatus.isPermanentlyDenied || alwaysStatus.isRestricted) {
+      return false;
+    }
+    final accepted =
+        await showPermissionDisclosure(PermissionDisclosure.backgroundLocation);
+    if (!accepted) {
+      _backgroundDeclinedThisSession = true;
+      return false;
+    }
 
     if (permission == LocationPermission.whileInUse) {
       permission = await Geolocator.requestPermission();

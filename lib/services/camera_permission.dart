@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../app_theme.dart';
+import 'permission_disclosure.dart';
 
 /// Asks for camera access before the camera is opened.
 ///
@@ -20,6 +21,19 @@ Future<bool> ensureCameraPermission(
   var cameraAllowed = false;
   var microphoneAllowed = !includeMicrophone;
   try {
+    final needsPrompt = await _willShowSystemPrompt(Permission.camera) ||
+        (includeMicrophone &&
+            await _willShowSystemPrompt(Permission.microphone));
+    if (needsPrompt) {
+      if (!context.mounted) return false;
+      final accepted = await showPermissionDisclosure(
+        includeMicrophone
+            ? PermissionDisclosure.cameraAndMicrophone
+            : PermissionDisclosure.camera,
+        context: context,
+      );
+      if (!accepted) return false;
+    }
     cameraAllowed = await _requestIfNeeded(Permission.camera);
     if (includeMicrophone) {
       microphoneAllowed = await _requestIfNeeded(Permission.microphone);
@@ -106,6 +120,13 @@ class _ResumeObserver extends WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     onChange(state);
   }
+}
+
+Future<bool> _willShowSystemPrompt(Permission permission) async {
+  final status = await permission.status;
+  return !_isAllowed(status) &&
+      !status.isPermanentlyDenied &&
+      !status.isRestricted;
 }
 
 Future<bool> _requestIfNeeded(Permission permission) async {

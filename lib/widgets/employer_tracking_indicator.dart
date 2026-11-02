@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../app_theme.dart';
@@ -48,7 +50,9 @@ class EmployerTrackingIndicator extends StatelessWidget {
                 const SizedBox(width: 6),
                 Flexible(
                   child: Text(
-                    'Location tracked by employer',
+                    Platform.isIOS
+                        ? 'Location shared while the app is open'
+                        : 'Location tracked by employer',
                     style: TextStyle(
                       color: foreground,
                       fontSize: 12,

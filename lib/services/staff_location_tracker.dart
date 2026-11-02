@@ -12,8 +12,8 @@ import 'location_service.dart';
 ///
 /// Polling starts after check-in and stops on check-out. A timer posts every
 /// 15 minutes during that window. On Android a foreground location service
-/// keeps that going when the app is in the background. On iOS this needs
-/// Always location permission.
+/// keeps that going when the app is in the background. On iOS updates run
+/// only while the app is open, using When In Use location.
 class StaffLocationTracker with WidgetsBindingObserver {
   StaffLocationTracker._();
 
@@ -120,34 +120,25 @@ class StaffLocationTracker with WidgetsBindingObserver {
   }
 
   void _listenForBackgroundUpdates() {
-    if (!_started) return;
+    if (!_started || !Platform.isAndroid) return;
     _positionSub?.cancel();
-    final LocationSettings settings = Platform.isAndroid
-        ? AndroidSettings(
-            accuracy: LocationAccuracy.medium,
-            distanceFilter: 0,
-            intervalDuration: pollInterval,
-            foregroundNotificationConfig: const ForegroundNotificationConfig(
-              notificationTitle: 'Attendance location',
-              notificationText:
-                  'Sharing your location every 15 minutes until you check out',
-              notificationChannelName: 'Attendance location',
-              notificationIcon: AndroidResource(
-                name: 'ic_notification',
-                defType: 'drawable',
-              ),
-              setOngoing: true,
-              enableWakeLock: true,
-            ),
-          )
-        : AppleSettings(
-            accuracy: LocationAccuracy.medium,
-            distanceFilter: 0,
-            activityType: ActivityType.other,
-            pauseLocationUpdatesAutomatically: false,
-            showBackgroundLocationIndicator: true,
-            allowBackgroundLocationUpdates: true,
-          );
+    final LocationSettings settings = AndroidSettings(
+      accuracy: LocationAccuracy.medium,
+      distanceFilter: 0,
+      intervalDuration: pollInterval,
+      foregroundNotificationConfig: ForegroundNotificationConfig(
+        notificationTitle: 'Attendance location',
+        notificationText:
+            'Sharing your location every 15 minutes until you check out',
+        notificationChannelName: 'Attendance location',
+        notificationIcon: AndroidResource(
+          name: 'ic_notification',
+          defType: 'drawable',
+        ),
+        setOngoing: true,
+        enableWakeLock: true,
+      ),
+    );
 
     _positionSub = Geolocator.getPositionStream(locationSettings: settings)
         .listen(

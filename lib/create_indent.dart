@@ -5,7 +5,6 @@ import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
 import 'package:file_picker/file_picker.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'dart:convert';
 import 'app_theme.dart';
 import 'user_facing_error.dart';
@@ -273,19 +272,7 @@ class CreateIndentState extends State<CreateIndent> {
     }
   }
 
-  Future<void> checkPermissionStatus() async {
-    try {
-      final PermissionStatus storageStatus = await Permission.storage.status;
-      if (!storageStatus.isGranted) {
-        await Permission.storage.request();
-      }
-    } catch (e) {
-      print('[CreateIndent] Permission error: $e');
-    }
-  }
-
   void getFile() async {
-    await checkPermissionStatus();
     try {
     var res = await FilePicker.platform.pickFiles(allowMultiple: false);
     var file = res?.files.first;

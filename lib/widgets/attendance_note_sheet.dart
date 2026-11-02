@@ -92,6 +92,8 @@ class _AttendanceNoteSheetState extends State<_AttendanceNoteSheet> {
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final bottom = media.viewInsets.bottom + media.padding.bottom;
+    final accent = AppTheme.isDark ? AppTheme.accentBlue : AppTheme.navy;
+    final borderSide = BorderSide(color: AppTheme.border);
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 12, 20, 16 + bottom),
       child: Column(
@@ -103,7 +105,7 @@ class _AttendanceNoteSheetState extends State<_AttendanceNoteSheet> {
               width: 40,
               height: 4,
               decoration: BoxDecoration(
-                color: const Color(0xFFE8ECF1),
+                color: AppTheme.border,
                 borderRadius: BorderRadius.circular(99),
               ),
             ),
@@ -135,29 +137,40 @@ class _AttendanceNoteSheetState extends State<_AttendanceNoteSheet> {
             minLines: 2,
             maxLines: 4,
             textCapitalization: TextCapitalization.sentences,
+            cursorColor: accent,
+            style: TextStyle(
+              color: AppTheme.darkTextPrimary,
+              fontSize: 14.5,
+              fontWeight: FontWeight.w500,
+            ),
             onChanged: (_) {
               if (_error != null) setState(() => _error = null);
             },
             decoration: InputDecoration(
               labelText: widget.requireNote ? 'Note' : 'Note (optional)',
+              labelStyle: const TextStyle(color: AppTheme.mutedGrey),
+              floatingLabelStyle: TextStyle(color: accent),
               hintText: widget.requireNote
                   ? 'Why are you checking in from this location?'
                   : 'Anything your team should know',
+              hintStyle: TextStyle(
+                color: AppTheme.mutedGrey.withValues(alpha: 0.8),
+              ),
               alignLabelWithHint: true,
               errorText: _error,
               filled: true,
-              fillColor: const Color(0xFFF8FAFC),
+              fillColor: AppTheme.darkBackgroundPrimaryLight,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
-                borderSide: const BorderSide(color: Color(0xFFE8ECF1)),
+                borderSide: borderSide,
               ),
               enabledBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
-                borderSide: const BorderSide(color: Color(0xFFE8ECF1)),
+                borderSide: borderSide,
               ),
               focusedBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
-                borderSide: const BorderSide(color: AppTheme.navy, width: 1.4),
+                borderSide: BorderSide(color: accent, width: 1.4),
               ),
             ),
           ),
@@ -170,7 +183,7 @@ class _AttendanceNoteSheetState extends State<_AttendanceNoteSheet> {
                   style: OutlinedButton.styleFrom(
                     foregroundColor: AppTheme.darkTextPrimary,
                     minimumSize: const Size.fromHeight(48),
-                    side: const BorderSide(color: Color(0xFFE8ECF1)),
+                    side: borderSide,
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14),
                     ),
@@ -186,7 +199,7 @@ class _AttendanceNoteSheetState extends State<_AttendanceNoteSheet> {
                 child: ElevatedButton(
                   onPressed: _submit,
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.navy,
+                    backgroundColor: accent,
                     foregroundColor: Colors.white,
                     elevation: 0,
                     minimumSize: const Size.fromHeight(48),

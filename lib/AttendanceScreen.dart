@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -520,7 +521,7 @@ class _AttendanceScreenState extends State<AttendanceScreen>
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 22, 16, 28),
       children: [
-        const BackgroundLocationBanner(),
+        if (!Platform.isIOS) const BackgroundLocationBanner(),
         _statusHeader(status),
         const SizedBox(height: 14),
         _locationBanner(inRange: inRange),
@@ -1256,6 +1257,8 @@ class _LocationOverrideDialogState extends State<_LocationOverrideDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final accent = AppTheme.isDark ? AppTheme.accentBlue : AppTheme.navy;
+    final borderSide = BorderSide(color: AppTheme.border);
     return AlertDialog(
       backgroundColor: AppTheme.darkBackgroundSecondary,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
@@ -1285,12 +1288,36 @@ class _LocationOverrideDialogState extends State<_LocationOverrideDialog> {
             minLines: 1,
             maxLines: 3,
             textCapitalization: TextCapitalization.sentences,
+            cursorColor: accent,
+            style: TextStyle(
+              color: AppTheme.darkTextPrimary,
+              fontSize: 14.5,
+              fontWeight: FontWeight.w500,
+            ),
+            onChanged: (_) {
+              if (_error.isNotEmpty) setState(() => _error = '');
+            },
             decoration: InputDecoration(
               labelText: 'Note',
+              labelStyle: const TextStyle(color: AppTheme.mutedGrey),
+              floatingLabelStyle: TextStyle(color: accent),
+              hintText: 'Why are you overriding?',
+              hintStyle: TextStyle(
+                color: AppTheme.mutedGrey.withValues(alpha: 0.8),
+              ),
               filled: true,
-              fillColor: const Color(0xFFF8FAFC),
+              fillColor: AppTheme.darkBackgroundPrimaryLight,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
+                borderSide: borderSide,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: borderSide,
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: accent, width: 1.4),
               ),
             ),
           ),
@@ -1330,7 +1357,7 @@ class _LocationOverrideDialogState extends State<_LocationOverrideDialog> {
             Navigator.of(context).pop(note);
           },
           style: ElevatedButton.styleFrom(
-            backgroundColor: AppTheme.navy,
+            backgroundColor: accent,
             foregroundColor: Colors.white,
             elevation: 0,
             shape: RoundedRectangleBorder(
