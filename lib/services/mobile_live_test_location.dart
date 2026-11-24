@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:geolocator/geolocator.dart';
 
 import '../models/mobile_live_test.dart';
-import 'permission_disclosure.dart';
+import 'location_service.dart';
 
 /// Device location for Mobile Live Test uploads.
 /// Outside the site radius (or if GPS is unavailable), site coordinates are used
@@ -27,47 +27,14 @@ class MobileLiveTestLocationResult {
 }
 
 Future<MobileLiveTestLocationResult> ensureMobileLiveTestLocationPermission() async {
-  final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-  if (!serviceEnabled) {
-    return const MobileLiveTestLocationResult(
-      ok: false,
-      error:
-          'Location services are turned off. Turn them on to continue this task.',
-      openSettings: true,
-    );
-  }
-
-  var permission = await Geolocator.checkPermission();
-  if (permission == LocationPermission.denied) {
-    final accepted =
-        await showPermissionDisclosure(PermissionDisclosure.location);
-    if (!accepted) {
-      return const MobileLiveTestLocationResult(
-        ok: false,
-        error: 'Location permission is required to continue this task.',
-      );
-    }
-    permission = await Geolocator.requestPermission();
-  }
-
-  if (permission == LocationPermission.denied) {
-    return const MobileLiveTestLocationResult(
-      ok: false,
-      error: 'Location permission is required to continue this task.',
-      openSettings: true,
-    );
-  }
-
-  if (permission == LocationPermission.deniedForever) {
-    return const MobileLiveTestLocationResult(
-      ok: false,
-      error:
-          'Location permission is permanently denied. Enable it in app settings.',
-      openSettings: true,
-    );
-  }
-
-  return const MobileLiveTestLocationResult(ok: true);
+  final permission = await LocationService.ensurePermission(
+    actionLabel: 'continue this task',
+  );
+  return MobileLiveTestLocationResult(
+    ok: permission.ok,
+    error: permission.error,
+    openSettings: permission.openSettings,
+  );
 }
 
 Future<MobileLiveTestLocationResult> fetchMobileLiveTestPosition({

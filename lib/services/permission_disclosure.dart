@@ -23,17 +23,23 @@ enum PermissionDisclosure {
 Future<bool> showPermissionDisclosure(
   PermissionDisclosure kind, {
   BuildContext? context,
+  Future<void> Function()? onAccepted,
 }) {
   final pending = _pending[kind];
   if (pending != null) return pending;
-  final future = _show(kind, context).whenComplete(() => _pending.remove(kind));
+  final future = _show(kind, context, onAccepted: onAccepted)
+      .whenComplete(() => _pending.remove(kind));
   _pending[kind] = future;
   return future;
 }
 
 final Map<PermissionDisclosure, Future<bool>> _pending = {};
 
-Future<bool> _show(PermissionDisclosure kind, BuildContext? context) async {
+Future<bool> _show(
+  PermissionDisclosure kind,
+  BuildContext? context, {
+  Future<void> Function()? onAccepted,
+}) async {
   final target = (context != null && context.mounted)
       ? context
       : globalNavigatorKey.currentState?.overlay?.context;
@@ -95,7 +101,12 @@ Future<bool> _show(PermissionDisclosure kind, BuildContext? context) async {
             ),
           ),
           ElevatedButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
+            onPressed: () {
+              Navigator.of(dialogContext).pop(true);
+              final openSettings = onAccepted;
+              if (openSettings == null) return;
+              unawaited(_openSettingsAfterDialogCloses(openSettings));
+            },
             style: ElevatedButton.styleFrom(
               backgroundColor: AppTheme.navy,
               foregroundColor: Colors.white,
@@ -112,6 +123,15 @@ Future<bool> _show(PermissionDisclosure kind, BuildContext? context) async {
     },
   );
   return accepted ?? false;
+}
+
+/// The dialog route is still closing when Allow returns. Opening settings in
+/// that moment does nothing, so wait until the popup is gone.
+Future<void> _openSettingsAfterDialogCloses(
+  Future<void> Function() openSettings,
+) async {
+  await Future<void>.delayed(const Duration(milliseconds: 400));
+  await openSettings();
 }
 
 class _DisclosureContent {

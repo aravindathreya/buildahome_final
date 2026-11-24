@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../app_navigator.dart';
 import 'attendance_service.dart';
+import 'location_permission_policy.dart';
 import 'permission_disclosure.dart';
 
 class LocationResult {
@@ -91,9 +94,47 @@ class LocationService {
   /// user has said "Not now" in this app session.
   static bool _backgroundDeclinedThisSession = false;
 
+  static bool _dashboardPromptDone = false;
+  static bool _dashboardPromptInFlight = false;
+  static int _dashboardPromptMisses = 0;
+
+  /// Asks for while-in-use location once the staff dashboard is open.
+  ///
+  /// Check-in used to be the only caller, so staff who were not due to check
+  /// in never saw the system dialog. A permanent denial cannot show that
+  /// dialog; the profile setting opens the system page instead.
+  static Future<void> promptOnDashboardOpen() async {
+    if (_dashboardPromptDone || _dashboardPromptInFlight) return;
+    if (_dashboardPromptMisses >= 4) {
+      _dashboardPromptDone = true;
+      return;
+    }
+    _dashboardPromptInFlight = true;
+    try {
+      if (await hasWhenInUseAccess() || !await canRequestWhenInUse()) {
+        _dashboardPromptDone = true;
+        return;
+      }
+      if (globalNavigatorKey.currentState?.overlay == null) {
+        _dashboardPromptMisses++;
+        return;
+      }
+      await _ensureWhenInUsePermission(actionLabel: 'continue');
+      _dashboardPromptDone = true;
+    } catch (e) {
+      debugPrint('[Location] permission prompt failed: $e');
+    } finally {
+      _dashboardPromptInFlight = false;
+    }
+  }
+
   static Future<LocationResult> ensurePermission({
     String actionLabel = 'mark attendance',
   }) async {
+    final permission =
+        await _ensureWhenInUsePermission(actionLabel: actionLabel);
+    if (!permission.ok) return permission;
+
     final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
       return LocationResult(
@@ -104,28 +145,37 @@ class LocationService {
       );
     }
 
-    var permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      final accepted =
-          await showPermissionDisclosure(PermissionDisclosure.location);
-      if (!accepted) {
-        return const LocationResult(
-          ok: false,
-          error: 'Location permission is required to mark attendance.',
-        );
+    return const LocationResult(ok: true);
+  }
+
+  /// True when the OS can still show the location Allow dialog.
+  static Future<bool> canRequestWhenInUse() async {
+    if (await hasWhenInUseAccess()) return false;
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.deniedForever) return false;
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.unableToDetermine) {
+        return true;
       }
-      permission = await Geolocator.requestPermission();
-    }
-
-    if (permission == LocationPermission.denied) {
-      return LocationResult(
-        ok: false,
-        error: 'Location permission is required to $actionLabel.',
-        openSettings: true,
+    } catch (_) {}
+    try {
+      final status = await Permission.locationWhenInUse.status;
+      return LocationPermissionPolicy.shouldRequestSystemDialog(
+        permissionStatusName: status.name,
       );
+    } catch (_) {
+      return false;
     }
+  }
 
-    if (permission == LocationPermission.deniedForever) {
+  /// Explains location access, then opens the same settings page as the
+  /// profile Location control when the user taps Allow.
+  static Future<LocationResult> _ensureWhenInUsePermission({
+    required String actionLabel,
+  }) async {
+    if (await hasWhenInUseAccess()) return const LocationResult(ok: true);
+    if (!await canRequestWhenInUse()) {
       return const LocationResult(
         ok: false,
         error:
@@ -134,7 +184,27 @@ class LocationService {
       );
     }
 
-    return const LocationResult(ok: true);
+    final accepted = await showPermissionDisclosure(
+      PermissionDisclosure.location,
+      onAccepted: openRelevantLocationSettings,
+    );
+    if (!accepted) {
+      return LocationResult(
+        ok: false,
+        error: 'Location permission is required to $actionLabel.',
+      );
+    }
+
+    if (await hasWhenInUseAccess()) return const LocationResult(ok: true);
+    return LocationResult(
+      ok: false,
+      error: 'Location permission is required to $actionLabel.',
+    );
+  }
+
+  static bool _isWhileInUse(LocationPermission permission) {
+    return permission == LocationPermission.whileInUse ||
+        permission == LocationPermission.always;
   }
 
   /// Asks for background ("always") location after when-in-use is granted.
@@ -148,32 +218,24 @@ class LocationService {
 
     final current = await ensurePermission();
     if (!current.ok) return false;
-
-    var permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.always) return true;
+    if (await hasBackgroundAccess()) return true;
     if (_backgroundDeclinedThisSession) return false;
 
     final alwaysStatus = await Permission.locationAlways.status;
+    if (alwaysStatus.isGranted) return true;
     if (alwaysStatus.isPermanentlyDenied || alwaysStatus.isRestricted) {
       return false;
     }
-    final accepted =
-        await showPermissionDisclosure(PermissionDisclosure.backgroundLocation);
+    final accepted = await showPermissionDisclosure(
+      PermissionDisclosure.backgroundLocation,
+      onAccepted: () => openBackgroundLocationSettings(),
+    );
     if (!accepted) {
       _backgroundDeclinedThisSession = true;
       return false;
     }
 
-    if (permission == LocationPermission.whileInUse) {
-      permission = await Geolocator.requestPermission();
-    }
-    if (permission == LocationPermission.always) return true;
-
-    final always = await Permission.locationAlways.request();
-    if (always.isGranted) return true;
-
-    permission = await Geolocator.checkPermission();
-    return permission == LocationPermission.always;
+    return hasBackgroundAccess();
   }
 
   static Future<LocationResult> getCurrentPosition() async {
@@ -199,6 +261,22 @@ class LocationService {
         ok: false,
         error: 'Unable to get your current location. Please try again.',
       );
+    }
+  }
+
+  static Future<bool> hasWhenInUseAccess() async {
+    try {
+      if (_isWhileInUse(await Geolocator.checkPermission())) return true;
+    } catch (_) {}
+    try {
+      final whenInUse = await Permission.locationWhenInUse.status;
+      if (LocationPermissionPolicy.isGrantedStatusName(whenInUse.name)) {
+        return true;
+      }
+      final location = await Permission.location.status;
+      return LocationPermissionPolicy.isGrantedStatusName(location.name);
+    } catch (_) {
+      return false;
     }
   }
 

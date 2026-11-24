@@ -15,7 +15,7 @@ import 'services/profile_picture_service.dart';
 import 'services/theme_service.dart';
 import 'widgets/profile_picture_dialog.dart';
 
-/// Account profile: phone, photo, and location permission controls.
+/// Account profile: phone, photo, notifications, and location permission controls.
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
 
@@ -30,6 +30,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   String _phone = '';
   String _projectNumber = '';
   String? _picturePath;
+  bool? _locationOn;
+  bool? _locationCanAsk;
   bool? _backgroundLocationOn;
   bool _loading = true;
 
@@ -40,9 +42,16 @@ class _ProfileScreenState extends State<ProfileScreen>
   bool get _isClient => _role.trim().toLowerCase() == 'client';
 
   bool get _showLocationControls {
-    if (Platform.isIOS) return false;
     final role = _role.trim().toLowerCase();
     return role.isNotEmpty && role != 'client';
+  }
+
+  /// Background ("all the time") location is Android-only. iOS uses location
+  /// while the app is open, so the profile setting there is the app's
+  /// location permission page.
+  bool get _showBackgroundLocationControls {
+    if (Platform.isIOS) return false;
+    return _showLocationControls;
   }
 
   bool get _showProjectNumber => _isClient && _projectNumber.isNotEmpty;
@@ -100,9 +109,16 @@ class _ProfileScreenState extends State<ProfileScreen>
       displayName = 'User';
     }
 
+    bool? locationOn;
+    bool? locationCanAsk;
     bool? backgroundOn;
     if (role.isNotEmpty && role.toLowerCase() != 'client') {
-      backgroundOn = await LocationService.hasBackgroundAccess();
+      locationOn = await LocationService.hasWhenInUseAccess();
+      locationCanAsk =
+          locationOn ? false : await LocationService.canRequestWhenInUse();
+      if (!Platform.isIOS) {
+        backgroundOn = await LocationService.hasBackgroundAccess();
+      }
     }
 
     String appVersion = _appVersion;
@@ -125,6 +141,8 @@ class _ProfileScreenState extends State<ProfileScreen>
       _phone = phone;
       _projectNumber = projectNumber;
       _picturePath = picture;
+      _locationOn = locationOn;
+      _locationCanAsk = locationCanAsk;
       _backgroundLocationOn = backgroundOn;
       _appVersion = appVersion;
       _loading = false;
@@ -133,9 +151,24 @@ class _ProfileScreenState extends State<ProfileScreen>
 
   Future<void> _refreshLocationPermission() async {
     if (!_showLocationControls) return;
-    final backgroundOn = await LocationService.hasBackgroundAccess();
+    final locationOn = await LocationService.hasWhenInUseAccess();
+    final locationCanAsk =
+        locationOn ? false : await LocationService.canRequestWhenInUse();
+    final backgroundOn = _showBackgroundLocationControls
+        ? await LocationService.hasBackgroundAccess()
+        : null;
     if (!mounted) return;
-    setState(() => _backgroundLocationOn = backgroundOn);
+    setState(() {
+      _locationOn = locationOn;
+      _locationCanAsk = locationCanAsk;
+      if (_showBackgroundLocationControls) {
+        _backgroundLocationOn = backgroundOn;
+      }
+    });
+  }
+
+  Future<void> _onLocationButton() async {
+    await LocationService.openRelevantLocationSettings();
   }
 
   Future<void> _changeProfilePicture() async {
@@ -156,7 +189,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     }
   }
 
-  Future<void> _openLocationSettings() async {
+  Future<void> _openBackgroundLocationSettings() async {
     await LocationService.openBackgroundLocationSettings();
   }
 
@@ -268,7 +301,7 @@ class _ProfileScreenState extends State<ProfileScreen>
       },
     );
     if (turnOff != true || !mounted) return;
-    await LocationService.openBackgroundLocationSettings();
+    await _openBackgroundLocationSettings();
   }
 
   String get _displayPhone {
@@ -326,6 +359,10 @@ class _ProfileScreenState extends State<ProfileScreen>
                                 _buildProjectNumberCard(),
                               ],
                               if (_showLocationControls) ...[
+                                const SizedBox(height: 16),
+                                _buildLocationAccessCard(),
+                              ],
+                              if (_showBackgroundLocationControls) ...[
                                 const SizedBox(height: 16),
                                 _buildLocationCard(),
                               ],
@@ -747,6 +784,114 @@ class _ProfileScreenState extends State<ProfileScreen>
     );
   }
 
+  Widget _buildLocationAccessCard() {
+    final locationOn = _locationOn;
+    final isOn = locationOn == true;
+    final statusColor =
+        isOn ? const Color(0xFF34D399) : const Color(0xFFFBBF24);
+    final statusBg = isOn
+        ? (AppTheme.isDark ? const Color(0xFF14352B) : const Color(0xFFD1FAE5))
+        : (AppTheme.isDark ? const Color(0xFF3A2F14) : const Color(0xFFFEF3C7));
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+      decoration: BoxDecoration(
+        color: AppTheme.backgroundSecondary,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppTheme.borderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: statusBg,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  isOn
+                      ? Icons.location_on_rounded
+                      : Icons.location_off_rounded,
+                  color: statusColor,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Location',
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      locationOn == null
+                          ? 'Checking permission…'
+                          : isOn
+                              ? 'Allowed'
+                              : 'Not allowed',
+                      style: TextStyle(
+                        color: statusColor,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            isOn
+                ? 'Location is used for attendance and site checks. You can change this in system settings.'
+                : 'Allow location so attendance and site checks can confirm where you are.',
+            style: TextStyle(
+              color: AppTheme.textSecondary,
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: 14),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton(
+              onPressed: locationOn == null ? null : _onLocationButton,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primaryColorConstLight,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              child: Text(
+                isOn
+                    ? 'Manage in settings'
+                    : _locationCanAsk == true
+                        ? 'Allow'
+                        : 'Open settings',
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildLocationCard() {
     final backgroundOn = _backgroundLocationOn;
     final isOn = backgroundOn == true;
@@ -835,7 +980,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                       ? null
                       : (isOn
                           ? _confirmTurnOffLocation
-                          : _openLocationSettings),
+                          : _openBackgroundLocationSettings),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: AppTheme.textPrimary,
                     side: BorderSide(color: AppTheme.borderColor),
@@ -853,7 +998,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               const SizedBox(width: 10),
               Expanded(
                 child: ElevatedButton(
-                  onPressed: _openLocationSettings,
+                  onPressed: _openBackgroundLocationSettings,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppTheme.primaryColorConstLight,
                     foregroundColor: Colors.white,

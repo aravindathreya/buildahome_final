@@ -51,6 +51,7 @@ import 'widgets/floating_glass_bottom_nav.dart';
 import 'widgets/modern_task_card.dart';
 import 'widgets/opening_project_splash.dart';
 import 'widgets/searchable_select.dart';
+import 'services/location_service.dart';
 import 'services/staff_location_tracker.dart';
 import 'widgets/attendance_prompt_dialog.dart';
 import 'widgets/daily_update_prompt_dialog.dart';
@@ -161,11 +162,21 @@ class _AdminDashboardState extends State<AdminDashboard>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        _startupPromptsFinished &&
-        mounted) {
-      unawaited(_maybeShowDailyUpdatePrompt());
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(_promptLocationIfStaff());
+      if (_startupPromptsFinished) {
+        unawaited(_maybeShowDailyUpdatePrompt());
+      }
     }
+  }
+
+  Future<void> _promptLocationIfStaff() async {
+    final role =
+        ((await SharedPreferences.getInstance()).getString('role') ?? '')
+            .trim()
+            .toLowerCase();
+    if (role.isEmpty || role == 'client') return;
+    await LocationService.promptOnDashboardOpen();
   }
 
   /// Wait for the login transition, then:
@@ -194,6 +205,13 @@ class _AdminDashboardState extends State<AdminDashboard>
       await NotificationPermissionController.instance.promptOnAppOpen();
     } catch (e) {
       debugPrint('[Startup] notification permission error: $e');
+    }
+    if (aborted()) return;
+
+    try {
+      await _promptLocationIfStaff();
+    } catch (e) {
+      debugPrint('[Startup] location permission error: $e');
     }
     if (aborted()) return;
 
