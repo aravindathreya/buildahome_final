@@ -186,7 +186,7 @@ class LocationService {
 
     final accepted = await showPermissionDisclosure(
       PermissionDisclosure.location,
-      onAccepted: openRelevantLocationSettings,
+      onAccepted: requestWhenInUseThenOpenSettings,
     );
     if (!accepted) {
       return LocationResult(
@@ -305,6 +305,17 @@ class LocationService {
   }
 
   static Future<void> openAppSettings() => Geolocator.openAppSettings();
+
+  /// iOS hides Location in this app's Settings until the app has asked the
+  /// system at least once. Ask first so the row exists, then open Settings.
+  static Future<void> requestWhenInUseThenOpenSettings() async {
+    if (!await hasWhenInUseAccess()) {
+      try {
+        await Geolocator.requestPermission();
+      } catch (_) {}
+    }
+    await openRelevantLocationSettings();
+  }
 
   /// Opens the right settings page: device Location (GPS) settings when
   /// location services are off, otherwise this app's permission settings.

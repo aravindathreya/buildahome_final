@@ -168,7 +168,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   Future<void> _onLocationButton() async {
-    await LocationService.openRelevantLocationSettings();
+    await LocationService.requestWhenInUseThenOpenSettings();
+    await _refreshLocationPermission();
   }
 
   Future<void> _changeProfilePicture() async {
