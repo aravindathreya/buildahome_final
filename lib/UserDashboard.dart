@@ -70,6 +70,7 @@ import 'services/mobile_documents_service.dart';
 import 'services/mobile_quick_actions.dart';
 import 'services/mobile_quick_actions_service.dart';
 import 'services/profile_picture_service.dart';
+import 'services/client_home_greeting.dart';
 import 'utilities/role_app_bar_color.dart';
 import 'widgets/client_home_tour.dart';
 import 'widgets/dashboard_chrome.dart';
@@ -487,6 +488,15 @@ class UserDashboardLayoutState extends State<UserDashboardLayout> {
     }
 
     String name = _getDisplayName(loadedUsername);
+    if (isClient) {
+      name = clientHomeGreetingLabel(
+        projectName: prefs.getString('project_name'),
+        projectNumber: prefs.getString('project_number') ??
+            prefs.getString('project_code'),
+        fallback: name,
+        emptyDefault: 'there',
+      );
+    }
     final projectName = (!isClient && widget.fromAdminDashboard)
         ? (prefs.getString('client_name') ?? '').trim()
         : '';
@@ -3169,9 +3179,11 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       });
     }
 
-    // Scheduler — staff only. Clients use Tasks and Slots instead.
-    if (!_isClientUser &&
-        rbac.canViewSync(_currentRole, RBACService.scheduler)) {
+    // Scheduler — staff by default. A Client only gets it when an admin
+    // enabled it in Mobile -> Quick Actions.
+    if ((!_isClientUser &&
+            rbac.canViewSync(_currentRole, RBACService.scheduler)) ||
+        (_isClientUser && _isQuickActionSavedForProjectHome('Scheduler'))) {
       menuItems.add({
         'title': 'Scheduler',
         'icon': Icons.calendar_today_rounded,
@@ -3239,9 +3251,10 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       });
     }
 
-    // Checklist — staff only.
-    if (!_isClientUser &&
-        rbac.canViewSync(_currentRole, RBACService.checklist)) {
+    // Checklist — staff by default; a Client only when an admin enabled it.
+    if ((!_isClientUser &&
+            rbac.canViewSync(_currentRole, RBACService.checklist)) ||
+        (_isClientUser && _isQuickActionSavedForProjectHome('Checklist'))) {
       menuItems.add({
         'title': 'Checklist',
         'icon': Icons.checklist,
@@ -3449,14 +3462,42 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     'Checklist',
   };
 
-  /// Clients always get Tasks, Slots, and the old site-visit tile, and never
-  /// Schedule or Checklist — including when a saved Quick Actions config
-  /// says otherwise.
+  /// True when a saved Mobile -> Quick Actions list exists for this home.
+  /// A saved list is the grid, so nothing below may add or remove a tile.
+  bool get _hasSavedProjectQuickActions {
+    final snapshot = MobileQuickActionsService.instance
+        .snapshot(MobileQuickActionSurface.projectHomeNew);
+    return snapshot != null && snapshot.configured;
+  }
+
+  /// True when an admin enabled the action with this Flutter [title] for the
+  /// current role on the new project home.
+  bool _isQuickActionSavedForProjectHome(String title) {
+    final snapshot = MobileQuickActionsService.instance
+        .snapshot(MobileQuickActionSurface.projectHomeNew);
+    if (snapshot == null || !snapshot.configured) return false;
+    for (final rawKey in snapshot.actionKeys) {
+      final canonical = canonicalizeMobileQuickActionKey(rawKey);
+      if (canonical.isEmpty) continue;
+      if (flutterTitleForMobileQuickAction(
+              MobileQuickActionSurface.projectHomeNew, canonical) ==
+          title) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Not-configured fallback only: Clients get Tasks, Slots, and the old
+  /// site-visit tile, and no Schedule or Checklist. Once an admin saved a
+  /// Quick Actions list the saved list wins, so an enabled Schedule or
+  /// Checklist is shown.
   List<Map<String, dynamic>> _shapeClientQuickActions(
     List<Map<String, dynamic>> actions,
     List<Map<String, dynamic>> catalog,
   ) {
     if (!_isClientUser) return actions;
+    if (_hasSavedProjectQuickActions) return actions;
 
     final next = actions
         .where((item) => !_clientHiddenQuickActionTitles

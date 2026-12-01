@@ -810,18 +810,32 @@ class _ApprovedPoDetailScreenState extends State<ApprovedPoDetailScreen> {
     setState(() => _userRole = prefs.getString('role'));
   }
 
+  /// Split PO card: site proof must go to THIS split's task (vendor / item run),
+  /// never to a sibling split of the same indent.
+  ApprovedPo get _splitHint => widget.listItem ?? _item!;
+
   Future<void> _refreshSiteProofTask(ApprovedPo item) async {
     setState(() => _siteProofTaskLoading = true);
+    final hint = _splitHint;
+    final scoped = hint.isSplitPo &&
+        (hint.siteProofItemRunId.isNotEmpty || hint.vendorId.isNotEmpty);
+    final hintVendor = scoped && hint.vendorId.isNotEmpty ? hint.vendorId : null;
+    final hintRun =
+        scoped && hint.siteProofItemRunId.isNotEmpty ? hint.siteProofItemRunId : null;
     // Prefer an open site-proof task (remaining vendor/batch) over a completed sibling.
     var task = await findIndentSiteProofTask(
       indentId: item.indentId.toString(),
       projectId: item.projectId > 0 ? item.projectId.toString() : null,
+      vendorId: hintVendor,
+      itemRunId: hintRun,
       fetchIfMissing: true,
       includeCompleted: false,
     );
     task ??= await findIndentSiteProofTask(
       indentId: item.indentId.toString(),
       projectId: item.projectId > 0 ? item.projectId.toString() : null,
+      vendorId: hintVendor,
+      itemRunId: hintRun,
       fetchIfMissing: true,
       includeCompleted: true,
     );
@@ -838,7 +852,12 @@ class _ApprovedPoDetailScreenState extends State<ApprovedPoDetailScreen> {
       _error = null;
     });
     try {
-      final detail = await ApprovedPoService().fetchDetail(widget.indentId);
+      final hint = widget.listItem;
+      final detail = await ApprovedPoService().fetchDetail(
+        widget.indentId,
+        poNumber: hint != null && hint.isSplitPo ? hint.poNumber : null,
+        vendorId: hint != null && hint.isSplitPo ? hint.vendorId : null,
+      );
       if (!mounted) return;
       setState(() {
         _item = detail;
@@ -1024,6 +1043,9 @@ class _ApprovedPoDetailScreenState extends State<ApprovedPoDetailScreen> {
             ),
           ];
     final workflowDoc = item.workflowDocument();
+    // Split indents can carry several PO PDFs (one per generated PO).
+    final workflowDocs = item.workflowDocuments();
+    final showAllDocs = workflowDocs.length > 1;
 
     return RefreshIndicator(
       color: ClientPortalDocTheme.accentBlue,
@@ -1040,8 +1062,22 @@ class _ApprovedPoDetailScreenState extends State<ApprovedPoDetailScreen> {
           const ClientPortalSectionHeading(label: 'Materials'),
           _ApprovedPoMaterialsCard(materials: materials),
           const SizedBox(height: 20),
-          const ClientPortalSectionHeading(label: 'PO document'),
-          if (workflowDoc != null)
+          ClientPortalSectionHeading(
+            label: showAllDocs ? 'PO documents' : 'PO document',
+          ),
+          if (showAllDocs)
+            for (final doc in workflowDocs) ...[
+              _ApprovedPoDocumentCard(
+                document: doc,
+                subtitle: (doc.taskName ?? '').isNotEmpty
+                    ? 'PO ${doc.taskName}'
+                    : 'Masked PO PDF. Amounts and rates are hidden.',
+                onOpen: () =>
+                    openWorkflowDocument(context, doc, clientMode: false),
+              ),
+              const SizedBox(height: 10),
+            ]
+          else if (workflowDoc != null)
             _ApprovedPoDocumentCard(
               document: workflowDoc,
               onOpen: () => _openMaskedDocument(item),

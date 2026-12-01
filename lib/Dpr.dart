@@ -12,6 +12,36 @@ import 'services/rbac_service.dart';
 import 'widgets/themed_scaffold.dart';
 import 'widgets/skeleton_loader.dart';
 
+/// Roles that can add a daily update, including photos, in the same flow
+/// site engineers use.
+///
+/// Matches the strings stored on the user (`Project Coordinator`,
+/// `Assistant project coordinator`) and the aliases used in the app
+/// (`PC`, `APC`, `APCC`, `Project Co-ordinator`).
+bool canAddDailyUpdateForRole(String? role) {
+  final mapped = RBACService().normalizeRole(role) ?? role ?? '';
+  final n = mapped
+      .toLowerCase()
+      .trim()
+      .replaceAll(RegExp(r'[_-]+'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ');
+  if (n == 'site engineer' || n == 'super admin' || n == 'admin') {
+    return true;
+  }
+  if (n == 'apc' ||
+      n == 'apcc' ||
+      n == 'assistant project coordinator' ||
+      n == 'assistant project co ordinator') {
+    return true;
+  }
+  if (n == 'pc' ||
+      n == 'project coordinator' ||
+      n == 'project co ordinator') {
+    return true;
+  }
+  return false;
+}
+
 class DprScreen extends StatefulWidget {
   final String title;
   final bool embedded;
@@ -264,10 +294,9 @@ class DprState extends State<DprScreen> {
         '';
     final normalized = role.toLowerCase().trim().replaceAll(RegExp(r'\s+'), ' ');
     // Super Admin is often stored as Admin in prefs.
-    // Site engineers can add updates, but cannot delete photos or updates.
-    final canAdd = normalized == 'site engineer' ||
-        normalized == 'super admin' ||
-        normalized == 'admin';
+    // Site engineers, PCs and APCs can add updates and photos.
+    // Only admins can delete photos or updates.
+    final canAdd = canAddDailyUpdateForRole(prefs.getString('role'));
     final canDelete =
         normalized == 'super admin' || normalized == 'admin';
     if (!mounted) return;

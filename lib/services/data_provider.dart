@@ -2290,6 +2290,14 @@ class DataProvider {
     if (name != null && name.trim().isNotEmpty && name.toLowerCase() != 'null') {
       await prefs.setString('client_name', name.trim());
     }
+    final storedProjectName = _stringValue(source?['project_name']) ??
+        projectName ??
+        _stringValue(source?['name']);
+    if (storedProjectName != null &&
+        storedProjectName.trim().isNotEmpty &&
+        storedProjectName.toLowerCase() != 'null') {
+      await prefs.setString('project_name', storedProjectName.trim());
+    }
 
     final value = _stringValue(source?['project_value']) ??
         _stringValue(source?['value']);

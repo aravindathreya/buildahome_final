@@ -2350,6 +2350,15 @@ bool isReceiptsAndAgreementsCategory(WorkflowDocumentCategory category) {
       (blob.contains('receipt') && blob.contains('agreement'));
 }
 
+bool isOfficeDocumentsCategory(WorkflowDocumentCategory category) {
+  final blob =
+      '${category.id} ${category.label} ${category.clientJourneyKey ?? ''} ${category.libraryGroupKey ?? ''}'
+          .toLowerCase();
+  return blob.contains('office_documents') ||
+      blob.contains('office documents') ||
+      blob.contains('all approved docs');
+}
+
 /// True when a folder can hold several peer uploads under one definition
 /// (Electrical / Plumbing points, Soil test, Booking form).
 bool isMultiFileDocumentBlob(String blob) {

@@ -18,10 +18,33 @@ import 'SlotsScreen.dart';
 import 'app_theme.dart';
 import 'ClientPortalScreen.dart';
 import 'ProjectSituationShell.dart';
+import 'AddDailyUpdate.dart';
+import 'AttendanceScreen.dart';
+import 'Dpr.dart';
+import 'Drawings.dart' show Documents;
+import 'InspectionRequest.dart';
+import 'NotesAndComments.dart';
+import 'ProjectFocusScreen.dart';
+import 'Scheduler.dart' hide AnimatedWidgetSlide, SlideDirection;
+import 'TechnicalSpecsScreen.dart';
+import 'TestReportsScreen.dart';
+import 'UploadPaymentProofScreen.dart';
+import 'VirtualTour.dart';
+import 'approved_pos_screen.dart';
+import 'chat_v1/chat_v1_app.dart';
+import 'checklist_categories.dart';
+import 'indents_screen.dart';
+import 'mobile_live_test_screen.dart';
+import 'notifcations.dart';
+import 'project_picker.dart';
+import 'stock_report.dart';
+import 'work_orders_screen.dart';
+import 'services/mobile_live_test_access.dart';
 import 'services/app_logout.dart';
 import 'widgets/notification_permission_banner.dart';
 import 'services/push/notification_permission_controller.dart';
 import 'services/data_provider.dart';
+import 'services/client_home_greeting.dart';
 import 'services/mobile_quick_actions.dart';
 import 'services/mobile_quick_actions_service.dart';
 
@@ -55,7 +78,13 @@ class LegacyClientHomeState extends State<LegacyClientHome> {
       loadedUsername = prefs.getString('username') ?? ' ';
     }
 
-    String name = _getDisplayName(loadedUsername);
+    String name = clientHomeGreetingLabel(
+      projectName: prefs.getString('project_name'),
+      projectNumber: prefs.getString('project_number') ??
+          prefs.getString('project_code'),
+      fallback: _getDisplayName(loadedUsername),
+      emptyDefault: 'Your',
+    );
     if (mounted) {
       setState(() {
         displayName = name;
@@ -281,6 +310,7 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
     final prefs = await SharedPreferences.getInstance();
     var projectId = prefs.getString('project_id')?.trim();
     final role = prefs.getString('role');
+    _sessionRole = role;
 
     if ((role ?? '').trim().toLowerCase() == 'client' &&
         (projectId == null || projectId.isEmpty)) {
@@ -453,6 +483,50 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
     }
   }
 
+  /// Role saved at sign-in (prefs `role`); only used for the few routes
+  /// that differ between Client and staff.
+  String? _sessionRole;
+
+  Future<bool> _isClientSession() async {
+    var role = _sessionRole;
+    if (role == null || role.trim().isEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      role = prefs.getString('role');
+    }
+    return (role ?? '').trim().toLowerCase() == 'client';
+  }
+
+  /// Tiles painted when no Quick Actions list is saved for
+  /// `project_home_old` yet. This is the original Old Project Home set; the
+  /// rest of [getMenuItems] only shows when an admin enables it in
+  /// Mobile -> Quick Actions.
+  static const List<String> _defaultQuickActionTitles = [
+    'For me',
+    'Project Timeline',
+    'Payments',
+    'Upgrades and Additions Cost',
+    'My tasks',
+    'Slots',
+    'Site Visit Reports',
+    'Project Gallery',
+    'Request Drawings',
+  ];
+
+  List<Map<String, dynamic>> _defaultQuickActions(
+    List<Map<String, dynamic>> catalog,
+  ) {
+    return [
+      for (final title in _defaultQuickActionTitles)
+        ...catalog.where((item) => item['title'] == title).take(1),
+    ];
+  }
+
+  /// Catalog of every quick action this home can open, by Flutter title.
+  /// `kMobileQuickActionTitlesBySurface[projectHomeOld]` maps backend keys
+  /// to these titles. There is no role/RBAC filter here: an action an admin
+  /// enabled for a role in Mobile -> Quick Actions is shown to that role,
+  /// Client included. To support a new action, add its title mapping in
+  /// mobile_quick_actions.dart and one item here.
   List<Map<String, dynamic>> getMenuItems() {
     List<Map<String, dynamic>> menuItems = [];
 
@@ -525,6 +599,202 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
       'route': () => RequestDrawingLayout(),
     });
 
+    // ---- Actions the new project home supports (UserDashboard). These only
+    // appear when enabled for the role in Mobile -> Quick Actions.
+    menuItems.add({
+      'title': 'Scheduler',
+      'icon': Icons.calendar_today_rounded,
+      'route': () => const TaskWidget(),
+    });
+
+    menuItems.add({
+      'title': 'Checklist',
+      'icon': Icons.checklist,
+      'route': () => ChecklistCategoriesLayout(),
+    });
+
+    menuItems.add({
+      'title': 'Indents',
+      'icon': Icons.request_quote,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        final projectId = (DataProvider().clientProjectId ??
+                prefs.getString('project_id') ??
+                '')
+            .trim();
+        final projectName = (prefs.getString('client_name') ?? '').trim();
+        return IndentsScreenLayout(
+          initialProjectId: projectId.isEmpty ? null : projectId,
+          initialProjectName: projectName.isEmpty ? null : projectName,
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Create Indent',
+      'icon': Icons.add_box_outlined,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        return IndentsScreenLayout(
+          initialTab: kIndentsCreateTab,
+          initialProjectId: prefs.getString('project_id'),
+          initialProjectName: prefs.getString('client_name'),
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Approved POs',
+      'icon': Icons.receipt_long_outlined,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        final projectId = (DataProvider().clientProjectId ??
+                prefs.getString('project_id') ??
+                '')
+            .trim();
+        final projectName = (prefs.getString('client_name') ?? '').trim();
+        return ApprovedPosScreenLayout(
+          initialProjectId: projectId.isEmpty ? null : projectId,
+          initialProjectName: projectName.isEmpty ? null : projectName,
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Work orders',
+      'icon': Icons.engineering_outlined,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        return WorkOrdersScreenLayout(
+          salesSopId: prefs.getString('sales_sop_id'),
+          projectId: prefs.getString('project_id'),
+          initialProjectName: prefs.getString('client_name'),
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Updates',
+      'icon': Icons.campaign_rounded,
+      'route': () async {
+        if (await _isClientSession()) return const DprScreen(title: 'Updates');
+        final prefs = await SharedPreferences.getInstance();
+        return AddDailyUpdate(
+          initialProjectId: prefs.getString('project_id'),
+          initialProjectName: prefs.getString('client_name'),
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Upload proof',
+      'icon': Icons.cloud_upload_rounded,
+      'route': () async => UploadPaymentProofScreen(
+            showPendingPayments: !(await _isClientSession()),
+            allowUpload: true,
+          ),
+    });
+
+    menuItems.add({
+      'title': 'Documents',
+      'icon': Icons.folder_copy_rounded,
+      'route': () => Documents(),
+    });
+
+    menuItems.add({
+      'title': '3D House Tour',
+      'icon': Icons.view_in_ar_rounded,
+      'route': () => const VirtualTourScreen(),
+    });
+
+    // Backend key `chatbox` (and its alias chat_v1). Clients use Chat V1,
+    // staff open the project's Notes & Comments.
+    menuItems.add({
+      'title': 'Notes & Comments',
+      'icon': Icons.forum_outlined,
+      'route': () async {
+        if (await _isClientSession()) return ChatV1App.openQuick();
+        return NotesAndComments();
+      },
+    });
+
+    menuItems.add({
+      'title': 'Project Status',
+      'icon': Icons.flag_outlined,
+      'route': () => ProjectFocusScreen.openQuick(),
+    });
+
+    menuItems.add({
+      'title': 'Inspection Requests',
+      'icon': Icons.fact_check_outlined,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        return InspectionRequestLayout(
+          fixedProjectId: prefs.getString('project_id'),
+          projectFixed: true,
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Technical Specs',
+      'icon': Icons.article_outlined,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        return TechnicalSpecsScreen(
+          fixedProjectId: prefs.getString('project_id'),
+          fixedSalesSopId: prefs.getString('sales_sop_id'),
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'Stock Report',
+      'icon': Icons.inventory,
+      'route': () => const StockReportLayout(),
+    });
+
+    menuItems.add({
+      'title': 'Attendance',
+      'icon': Icons.fingerprint_rounded,
+      'route': () => const AttendanceScreen(),
+    });
+
+    menuItems.add({
+      'title': 'Test Reports',
+      'icon': Icons.science,
+      'route': () async {
+        final prefs = await SharedPreferences.getInstance();
+        final projectId = prefs.getString('project_id');
+        return TestReportsScreen(
+          fixedProjectId: projectId,
+          projectFixed: projectId != null && projectId.isNotEmpty,
+        );
+      },
+    });
+
+    menuItems.add({
+      'title': 'My Notifications',
+      'icon': Icons.notifications_on,
+      'route': () => Notifications(),
+    });
+
+    menuItems.add({
+      'title': 'Projects',
+      'icon': Icons.list,
+      // Opened by _handleMenuTap through the project picker sheet.
+      'route': () => const SizedBox.shrink(),
+    });
+
+    // Mobile Live Test stays behind its own access check (test tool).
+    if (MobileLiveTestAccess.canEnable(_sessionRole)) {
+      menuItems.add({
+        'title': MobileLiveTestAccess.menuTitle,
+        'icon': Icons.phonelink_setup_outlined,
+        'route': () => const MobileLiveTestScreen(),
+      });
+    }
+
     return menuItems;
   }
 
@@ -535,7 +805,7 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
     final resolved = resolveMobileQuickActions(
       surface: MobileQuickActionSurface.projectHomeOld,
       catalog: catalogItems,
-      fallback: catalogItems,
+      fallback: _defaultQuickActions(catalogItems),
       snapshot: snapshot,
     );
     final menuItems = snapshot?.configured == true
@@ -554,10 +824,6 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
         final portal = menuItems.indexWhere((item) => item['title'] == 'For me');
         menuItems.insert(portal >= 0 ? portal + 1 : 0, timeline);
       }
-      menuItems.removeWhere((item) {
-        final title = item['title']?.toString();
-        return title == 'Scheduler' || title == 'Checklist';
-      });
       for (final title in ['My tasks', 'Slots', 'Site Visit Reports']) {
         if (menuItems.any((item) => item['title'] == title)) continue;
         for (final item in catalogItems) {
@@ -950,8 +1216,13 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
   }
 
   Future<void> _handleMenuTap(Map<String, dynamic> item) async {
+    if (item['title']?.toString() == 'Projects') {
+      await ProjectPickerScreen.show(context);
+      return;
+    }
     final routeResult = item['route']();
     final widget = routeResult is Future ? await routeResult : routeResult;
+    if (widget is! Widget) return;
     await _navigateToWidget(widget);
   }
 

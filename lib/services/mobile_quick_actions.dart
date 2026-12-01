@@ -172,6 +172,11 @@ const Map<MobileQuickActionSurface, Map<String, String>>
     'work_orders': 'Work orders',
     'technical_specs': 'Technical Specs',
   },
+  // Old Project Home (LegacyClientHome). Every canonical key has a title so
+  // any action enabled in Mobile -> Quick Actions for `project_home_old` is
+  // painted for any role, Client included. To add a future action: add its
+  // key here, and add the matching catalog item in
+  // LegacyClientHome.getMenuItems().
   MobileQuickActionSurface.projectHomeOld: {
     'client_portal': 'For me',
     'my_tasks': 'My tasks',
@@ -186,6 +191,22 @@ const Map<MobileQuickActionSurface, Map<String, String>>
     'checklist': 'Checklist',
     'request_drawings': 'Request Drawings',
     'technical_specs': 'Technical Specs',
+    'upload_payment_proof': 'Upload proof',
+    'project_status': 'Project Status',
+    'indents': 'Indents',
+    'create_indent': 'Create Indent',
+    'approved_pos': 'Approved POs',
+    'documents': 'Documents',
+    'updates': 'Updates',
+    'virtual_tour': '3D House Tour',
+    'inspection_requests': 'Inspection Requests',
+    'projects': 'Projects',
+    'attendance': 'Attendance',
+    'stock_report': 'Stock Report',
+    'test_reports': 'Test Reports',
+    'notifications': 'My Notifications',
+    'mobile_live_test': 'Mobile Live Test',
+    'work_orders': 'Work orders',
   },
   MobileQuickActionSurface.projectHomeNew: {
     'client_portal': 'Client Portal',

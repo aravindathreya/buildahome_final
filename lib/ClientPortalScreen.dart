@@ -12,6 +12,7 @@ import 'client_portal/client_portal_kyc_checklist.dart';
 import 'client_portal/client_portal_kyc_document_screen.dart';
 import 'client_portal/kyc_document_record.dart';
 import 'documents_v1/documents_v1_home_screen.dart';
+import 'documents_v1/office_documents_screen.dart';
 import 'documents_v1/receipts_agreements_screen.dart';
 import 'models/workflow_document.dart';
 import 'SalesSopCardsScreen.dart';
@@ -20,6 +21,7 @@ import 'services/data_provider.dart';
 import 'services/document_role_access.dart';
 import 'services/mobile_documents.dart';
 import 'services/mobile_documents_service.dart';
+import 'services/office_documents_service.dart';
 import 'services/receipts_agreements_service.dart';
 import 'services/workflow_document_service.dart';
 import 'widgets/open_shared_document.dart';
@@ -59,6 +61,12 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
   /// ERP Receipts and Agreements (same files as the ERP page). Null until
   /// loaded or when the request failed; then the library row is used.
   ReceiptsAgreementsResult? _erpReceipts;
+  OfficeDocumentsResult? _erpOfficeDocuments;
+
+  /// Old (non-Sales-SOP) client: the portal API has no Sales SOP for them, so
+  /// the hub is built from the ERP project id in prefs (same id the legacy
+  /// home uses) instead of showing "No project linked".
+  bool _legacyProjectFallback = false;
 
   @override
   void initState() {
@@ -85,12 +93,14 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
     setState(() {
       _loading = true;
       _error = null;
+      _legacyProjectFallback = false;
     });
     try {
       final prefs = await SharedPreferences.getInstance();
       _viewerRole = prefs.getString('role');
       _canSeeKyc = roleCanSeeClientPortalKyc(_viewerRole);
       unawaited(_refreshErpReceipts(prefs));
+      unawaited(_refreshErpOfficeDocuments(prefs));
       unawaited(
         MobileDocumentsService.instance.ensureLibrary(
           projectId: (prefs.getString('project_id') ?? '').trim(),
@@ -170,7 +180,8 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
           );
           return;
         }
-        if (msg.toLowerCase().contains('no project')) {
+        if (isNoSopProjectMessage(msg)) {
+          if (await _bootstrapLegacyProjectFallback(prefs)) return;
           setState(() {
             _loading = false;
             _project = null;
@@ -209,7 +220,10 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
         return;
       }
       final msg = userFacingError(e);
-      if (msg.toLowerCase().contains('no project')) {
+      if (isNoSopProjectMessage(msg)) {
+        final prefs = await SharedPreferences.getInstance();
+        if (await _bootstrapLegacyProjectFallback(prefs)) return;
+        if (!mounted) return;
         setState(() {
           _loading = false;
           _project = null;
@@ -222,6 +236,40 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
         _error = msg;
       });
     }
+  }
+
+  /// Old clients have a real ERP project (prefs `project_id`, set at login and
+  /// used by LegacyClientHome) but no Sales SOP, so the client-portal API
+  /// answers "No project linked". Build the hub from the ERP project instead.
+  /// Returns false when prefs hold no project, so the caller keeps showing
+  /// "No project linked".
+  Future<bool> _bootstrapLegacyProjectFallback(SharedPreferences prefs) async {
+    final projectId = (prefs.getString('project_id') ?? '').trim();
+    if (projectId.isEmpty || projectId.toLowerCase() == 'null') return false;
+    final clientName = (prefs.getString('client_name') ??
+            prefs.getString('project_name') ??
+            '')
+        .trim();
+    final library = await _loadDocLibrary(prefs);
+    if (!mounted) return true;
+    setState(() {
+      _loading = false;
+      _error = null;
+      _tutorialDone = true;
+      _legacyProjectFallback = true;
+      _docLibrary = library;
+      _docsLoading = false;
+      _project = <String, dynamic>{
+        'client_name': clientName.isNotEmpty ? clientName : 'Your project',
+        'project_id': projectId,
+        'legacy_project_fallback': true,
+      };
+    });
+    // The fetches kicked off in _bootstrap key off the same prefs project id;
+    // refresh them so the cards reflect this project.
+    unawaited(_refreshErpReceipts(prefs));
+    unawaited(_refreshErpOfficeDocuments(prefs));
+    return true;
   }
 
   /// Loads the ERP Receipts and Agreements list for the selected project.
@@ -242,6 +290,26 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
     } catch (e) {
       debugPrint(
         '[ClientPortal] receipts_agreements fetch failed '
+        'project=$projectId: $e',
+      );
+    }
+  }
+
+  Future<void> _refreshErpOfficeDocuments(SharedPreferences prefs) async {
+    final projectId = (prefs.getString('project_id') ?? '').trim();
+    if (projectId.isEmpty) return;
+    final service = OfficeDocumentsService.instance;
+    final cached = service.cached(projectId);
+    if (cached != null && mounted && _erpOfficeDocuments == null) {
+      setState(() => _erpOfficeDocuments = cached);
+    }
+    try {
+      final result = await service.fetch(projectId, force: true);
+      if (!mounted) return;
+      setState(() => _erpOfficeDocuments = result);
+    } catch (e) {
+      debugPrint(
+        '[ClientPortal] office_documents fetch failed '
         'project=$projectId: $e',
       );
     }
@@ -516,6 +584,20 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
       return;
     }
 
+    final erpOffice = section.erpOfficeDocuments;
+    if (section.kind == ClientPortalHubKind.officeDocuments &&
+        erpOffice != null) {
+      _pushPortalSection(
+        OfficeDocumentsScreen(
+          projectId: erpOffice.projectId,
+          clientMode: true,
+          initial: erpOffice,
+        ),
+        refreshOnReturn: false,
+      );
+      return;
+    }
+
     // Super Admin impersonation: avoid client-session-only portal APIs and
     // open staff-safe detail screens for this project instead.
     if (widget.impersonatingClient) {
@@ -607,12 +689,14 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
   }
 
   List<ClientPortalHubItem> get _visiblePortalSections {
-    return buildClientPortalHubItems(
+    final items = buildClientPortalHubItems(
       _docLibrary,
-      includeKyc: _canSeeKyc,
+      includeKyc: _canSeeKyc && !_legacyProjectFallback,
       role: _viewerRole,
       erpReceipts: _erpReceipts,
+      erpOfficeDocuments: _erpOfficeDocuments,
     );
+    return _legacyProjectFallback ? legacyProjectHubItems(items) : items;
   }
 }
 

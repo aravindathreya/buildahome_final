@@ -78,6 +78,8 @@ class RBACService {
     'MEP ENGINEER': 'MEP engineer',
     'MEP Head': 'MEP engineer',
     'mep head': 'MEP engineer',
+    'Assistant Manager MEP': 'MEP engineer',
+    'assistant manager mep': 'MEP engineer',
     'Electrical Engineer': 'MEP engineer',
     'electrical engineer': 'MEP engineer',
     'PHE Engineer': 'MEP engineer',

@@ -66,11 +66,22 @@ class ApprovedPoService {
     return result;
   }
 
-  Future<ApprovedPo> fetchDetail(int indentId) async {
+  /// [poNumber] / [vendorId] pick one split of a split indent (one indent ->
+  /// several generated POs). Omit both for an ordinary indent; servers that do
+  /// not know about splits ignore them.
+  Future<ApprovedPo> fetchDetail(
+    int indentId, {
+    String? poNumber,
+    String? vendorId,
+  }) async {
     final auth = await _authParams();
+    final po = (poNumber ?? '').trim();
+    final vendor = (vendorId ?? '').trim();
     final query = <String, String>{
       'api_token': auth.token,
       if (auth.userId.isNotEmpty) 'user_id': auth.userId,
+      if (po.isNotEmpty) 'po_number': po,
+      if (vendor.isNotEmpty) 'vendor_id': vendor,
     };
 
     final body = await _getJson(

@@ -687,6 +687,17 @@ class LoginScreenNewState extends State<LoginScreenNew>
               projectNumber.toLowerCase() != 'null') {
             await DataProvider().persistProjectNumber(projectNumber);
           }
+          final projectName = (user['project_name'] ??
+                  body['project_name'] ??
+                  user['client_name'] ??
+                  body['client_name'])
+              ?.toString()
+              .trim();
+          if (projectName != null &&
+              projectName.isNotEmpty &&
+              projectName.toLowerCase() != 'null') {
+            await prefs.setString('project_name', projectName);
+          }
           if (role.trim().toLowerCase() == 'client' &&
               clientName != null &&
               clientName.isNotEmpty) {

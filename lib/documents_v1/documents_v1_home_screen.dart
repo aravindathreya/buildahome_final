@@ -13,12 +13,14 @@ import '../services/document_file_download.dart';
 import '../services/document_role_access.dart';
 import '../services/mobile_documents.dart';
 import '../services/mobile_documents_service.dart';
+import '../services/office_documents_service.dart';
 import '../services/receipts_agreements_service.dart';
 import '../services/workflow_document_service.dart';
 import '../widgets/skeleton_loader.dart';
 import '../widgets/workflow_document_viewer.dart';
 import 'document_visibility.dart';
 import 'documents_v1_detail_screen.dart';
+import 'office_documents_screen.dart';
 import 'receipts_agreements_screen.dart';
 import '../user_facing_error.dart';
 
@@ -47,14 +49,21 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
   final _searchCtrl = TextEditingController();
   ReceiptsAgreementsResult? _receipts;
   String? _receiptsProjectId;
+  OfficeDocumentsResult? _office;
+  String? _officeProjectId;
 
   MobileDocumentsService get _docs => MobileDocumentsService.instance;
 
-  /// Receipts and Agreements card: only when the backend says this role may
-  /// see the ERP page and the project has at least one file.
+  /// Receipts and Agreements card: when the backend says this role may
+  /// see the ERP page (including an empty list).
   bool get _receiptsAvailable {
     final result = _receipts;
-    return result != null && result.canView && result.total > 0;
+    return result != null && result.canView;
+  }
+
+  bool get _officeAvailable {
+    final result = _office;
+    return result != null && result.canView;
   }
 
   bool get _showReceiptsCard {
@@ -68,6 +77,19 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
           group.label.toLowerCase().contains(q) ||
           group.documents.any((doc) => doc.matchesSearch(q)),
     );
+  }
+
+  bool get _showOfficeCard {
+    if (!_officeAvailable) return false;
+    final result = _office!;
+    final q = _searchCtrl.text.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    if ('office documents'.contains(q) ||
+        'project documents'.contains(q) ||
+        'approved doc'.contains(q)) {
+      return true;
+    }
+    return result.documents.any((doc) => doc.matchesSearch(q));
   }
 
   Future<void> _loadReceipts(String projectId, {bool force = false}) async {
@@ -84,6 +106,25 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
           await ReceiptsAgreementsService.instance.fetch(pid, force: force);
       if (!mounted || _receiptsProjectId != pid) return;
       setState(() => _receipts = result);
+    } catch (_) {
+      // Endpoint not deployed yet or offline: the card simply stays hidden.
+    }
+  }
+
+  Future<void> _loadOffice(String projectId, {bool force = false}) async {
+    final pid = projectId.trim();
+    if (pid.isEmpty) return;
+    if (_officeProjectId != pid && mounted) {
+      setState(() {
+        _office = OfficeDocumentsService.instance.cached(pid);
+        _officeProjectId = pid;
+      });
+    }
+    try {
+      final result =
+          await OfficeDocumentsService.instance.fetch(pid, force: force);
+      if (!mounted || _officeProjectId != pid) return;
+      setState(() => _office = result);
     } catch (_) {
       // Endpoint not deployed yet or offline: the card simply stays hidden.
     }
@@ -159,6 +200,7 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
     final projectId = await _currentProjectId();
     if (!mounted || seq != _loadSeq) return;
     unawaited(_loadReceipts(projectId, force: force));
+    unawaited(_loadOffice(projectId, force: force));
 
     if (_appliedProjectId != null &&
         projectId.isNotEmpty &&
@@ -226,20 +268,52 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
 
   List<WorkflowDocumentCategory> get _visibleCategories {
     final receiptsCard = _receiptsAvailable;
+    final officeCard = _officeAvailable;
     final filtered = filterDocumentCategoriesForRole(
       _library?.libraryCategories ?? const [],
       _viewerRole,
       clientMode: widget.clientMode,
     )
-        // The pinned Receipts and Agreements card lists every ERP file, so
-        // the catalog copy is not shown twice.
+        // Pinned ERP cards list every file, so catalog copies are hidden.
         .where((category) =>
-            !(receiptsCard && isReceiptsAndAgreementsCategory(category)))
+            !(receiptsCard && isReceiptsAndAgreementsCategory(category)) &&
+            !(officeCard && isOfficeDocumentsCategory(category)))
         .toList();
     // Categories with no uploaded file stay hidden.
     return filterWorkflowCategoriesBySearch(
       visibleDocsCategories(filtered),
       _searchCtrl.text,
+    );
+  }
+
+  Widget _buildOfficeCard() {
+    final result = _office!;
+    final visual = categoryVisualFor(
+      categoryId: 'office_documents',
+      label: 'Office Documents',
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: ClientPortalCategoryCard(
+        icon: visual.icon,
+        title: 'Office Documents',
+        subtitle: result.total > 0
+            ? '${result.total} document${result.total == 1 ? '' : 's'}'
+            : 'Project documents and approved DOCs',
+        badgeCount: result.total,
+        iconBg: visual.iconBg,
+        iconFg: visual.iconFg,
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => OfficeDocumentsScreen(
+              projectId: _officeProjectId,
+              clientMode: widget.clientMode,
+              initial: result,
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -279,6 +353,7 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
   Widget build(BuildContext context) {
     final categories = _visibleCategories;
     final showReceipts = _showReceiptsCard;
+    final showOffice = _showOfficeCard;
 
     return Scaffold(
       backgroundColor: AppTheme.getBackgroundPrimary(context),
@@ -311,6 +386,7 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
                   )
                 : (_library?.libraryCategories.isEmpty ?? true) &&
                         !_receiptsAvailable &&
+                        !_officeAvailable &&
                         _searchCtrl.text.trim().isEmpty
                     ? _EmptyPane(onRetry: () => _load(force: true))
                     : RefreshIndicator(
@@ -329,8 +405,9 @@ class _DocumentsV1HomeScreenState extends State<DocumentsV1HomeScreen>
                               hint: 'Search all documents…',
                             ),
                             const SizedBox(height: 14),
+                            if (showOffice) _buildOfficeCard(),
                             if (showReceipts) _buildReceiptsCard(),
-                            if (categories.isEmpty && !showReceipts)
+                            if (categories.isEmpty && !showReceipts && !showOffice)
                               Padding(
                                 padding: const EdgeInsets.symmetric(vertical: 24),
                                 child: Text(

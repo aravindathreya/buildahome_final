@@ -24,6 +24,8 @@ import '../user_facing_error.dart';
 
 enum _WizardPhase { select, evidence, success }
 
+enum _AddSource { camera, gallery }
+
 class _LocalMedia {
   final File file;
   final bool isVideo;
@@ -1260,6 +1262,164 @@ class _MultiMaterialSiteProofScreenState
     return _stampCopy(picked, isVideo: true);
   }
 
+  Future<_AddSource?> _chooseAddSource({required bool video}) {
+    return showModalBottomSheet<_AddSource>(
+      context: context,
+      backgroundColor: AppTheme.darkBackgroundSecondary,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                  child: Text(
+                    video ? 'Add video' : 'Add photos',
+                    style: TextStyle(
+                      color: AppTheme.darkTextPrimary,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 16,
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text(
+                    video
+                        ? 'Record a new video, or choose one from your gallery.'
+                        : 'Take a photo, or select one or more from your gallery.',
+                    style: const TextStyle(
+                      color: AppTheme.mutedGrey,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+                ListTile(
+                  leading: Icon(
+                    video
+                        ? Icons.videocam_outlined
+                        : Icons.photo_camera_outlined,
+                    color: AppTheme.darkTextPrimary,
+                  ),
+                  title: Text(video ? 'Record video' : 'Take photo'),
+                  onTap: () =>
+                      Navigator.pop(sheetContext, _AddSource.camera),
+                ),
+                ListTile(
+                  leading: Icon(
+                    video
+                        ? Icons.video_library_outlined
+                        : Icons.photo_library_outlined,
+                    color: AppTheme.darkTextPrimary,
+                  ),
+                  title: const Text('Choose from gallery'),
+                  subtitle: video
+                      ? null
+                      : const Text('You can select more than one'),
+                  onTap: () =>
+                      Navigator.pop(sheetContext, _AddSource.gallery),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<List<_LocalMedia>> _pickPhotos({
+    required String slot,
+    int? limit,
+  }) async {
+    final source = await _chooseAddSource(video: false);
+    if (source == null || !mounted) return const [];
+    if (source == _AddSource.camera) {
+      final one = await _capturePhoto(slot: slot);
+      return one == null ? const [] : [one];
+    }
+
+    try {
+      final picked = await ImagePicker().pickMultiImage(
+        imageQuality: 85,
+        limit: limit,
+        requestFullMetadata: false,
+      );
+      if (picked.isEmpty) return const [];
+      final out = <_LocalMedia>[];
+      for (final file in picked) {
+        if (limit != null && out.length >= limit) break;
+        final media = await _stampCopy(file, isVideo: false);
+        if (media != null) out.add(media);
+      }
+      return out;
+    } catch (e) {
+      _snack(
+        'Could not open photos from the gallery: ${userFacingError(e)}',
+        error: true,
+      );
+      return const [];
+    }
+  }
+
+  Future<List<_LocalMedia>> _pickVideos({
+    required String slot,
+    int? limit,
+  }) async {
+    final source = await _chooseAddSource(video: true);
+    if (source == null || !mounted) return const [];
+    if (source == _AddSource.camera) {
+      final one = await _recordVideo(slot: slot);
+      return one == null ? const [] : [one];
+    }
+
+    try {
+      final room = limit ?? 1;
+      final files = await ImagePicker().pickMultiVideo(limit: room);
+      final out = <_LocalMedia>[];
+      for (final file in files) {
+        if (out.length >= room) break;
+        final media = await _stampCopy(file, isVideo: true);
+        if (media != null) out.add(media);
+      }
+      return out;
+    } catch (e) {
+      _snack(
+        'Could not open videos from the gallery: ${userFacingError(e)}',
+        error: true,
+      );
+      return const [];
+    }
+  }
+
+  Future<void> _appendMedia({
+    required String slot,
+    required bool video,
+    required bool vehicle,
+    required List<_LocalMedia> local,
+    required int remoteCount,
+    int? maxItems,
+  }) async {
+    final remaining =
+        maxItems == null ? null : maxItems - local.length - remoteCount;
+    if (remaining != null && remaining <= 0) return;
+    final picked = video
+        ? await _pickVideos(slot: slot, limit: remaining)
+        : await _pickPhotos(slot: slot, limit: remaining);
+    if (!mounted || picked.isEmpty) return;
+    setState(() => local.addAll(picked));
+    for (final media in picked) {
+      _startUpload(media, vehicle: vehicle);
+    }
+  }
+
   String _cameraErrorMessage(Object error, {required bool isVideo}) {
     final what = isVideo ? 'record a video' : 'take a photo';
     if (error is PlatformException) {
@@ -1660,7 +1820,7 @@ class _MultiMaterialSiteProofScreenState
               ),
               const SizedBox(height: 4),
               const Text(
-                'Delivery proof needs at least 1 photo and 1 video, measurement, and vehicle details with photo and video. Per-material photos are not required.',
+                'Delivery proof needs at least 1 photo and 1 video, measurement, and vehicle details with photo and video. Photos and videos can come from the camera or the gallery. Per-material photos are not required.',
                 style: TextStyle(
                   color: AppTheme.mutedGrey,
                   fontWeight: FontWeight.w600,
@@ -1690,7 +1850,7 @@ class _MultiMaterialSiteProofScreenState
               ),
               const SizedBox(height: 4),
               const Text(
-                'Minimum 1 photo and 1 video required',
+                'Minimum 1 photo and 1 video. Photos can be taken or selected from the gallery. Videos can be recorded or chosen from the gallery.',
                 style: TextStyle(
                   color: AppTheme.mutedGrey,
                   fontWeight: FontWeight.w600,
@@ -1704,12 +1864,15 @@ class _MultiMaterialSiteProofScreenState
                     .where((m) => !m.isVideo)
                     .toList(),
                 addLabel: 'Add photo',
-                onAdd: () async {
-                  final media = await _capturePhoto(slot: _slotDelivery);
-                  if (media == null || !mounted) return;
-                  setState(() => _commonPhotos.add(media));
-                  _startUpload(media, vehicle: false);
-                },
+                onAdd: () => _appendMedia(
+                  slot: _slotDelivery,
+                  video: false,
+                  vehicle: false,
+                  local: _commonPhotos,
+                  remoteCount: _remoteDeliveryMedia
+                      .where((m) => !m.isVideo)
+                      .length,
+                ),
                 allowRemove: !_proofLocked,
                 onRemove: (i) => unawaited(
                   _removeLocalMedia(_commonPhotos, i, vehicle: false),
@@ -1727,12 +1890,16 @@ class _MultiMaterialSiteProofScreenState
                     .toList(),
                 addLabel: 'Add video',
                 maxItems: 2,
-                onAdd: () async {
-                  final media = await _recordVideo(slot: _slotDelivery);
-                  if (media == null || !mounted) return;
-                  setState(() => _commonVideos.add(media));
-                  _startUpload(media, vehicle: false);
-                },
+                onAdd: () => _appendMedia(
+                  slot: _slotDelivery,
+                  video: true,
+                  vehicle: false,
+                  local: _commonVideos,
+                  remoteCount: _remoteDeliveryMedia
+                      .where((m) => m.isVideo)
+                      .length,
+                  maxItems: 2,
+                ),
                 allowRemove: !_proofLocked,
                 onRemove: (i) => unawaited(
                   _removeLocalMedia(_commonVideos, i, vehicle: false),
@@ -1878,12 +2045,16 @@ class _MultiMaterialSiteProofScreenState
                     .toList(),
                 addLabel: 'Add photo',
                 maxItems: 3,
-                onAdd: () async {
-                  final media = await _capturePhoto(slot: _slotVehicle);
-                  if (media == null || !mounted) return;
-                  setState(() => _vehiclePhotos.add(media));
-                  _startUpload(media, vehicle: true);
-                },
+                onAdd: () => _appendMedia(
+                  slot: _slotVehicle,
+                  video: false,
+                  vehicle: true,
+                  local: _vehiclePhotos,
+                  remoteCount: _remoteVehicleMedia
+                      .where((m) => !m.isVideo)
+                      .length,
+                  maxItems: 3,
+                ),
                 allowRemove: !_proofLocked,
                 onRemove: (i) => unawaited(
                   _removeLocalMedia(_vehiclePhotos, i, vehicle: true),
@@ -1901,12 +2072,16 @@ class _MultiMaterialSiteProofScreenState
                     .toList(),
                 addLabel: 'Add video',
                 maxItems: 2,
-                onAdd: () async {
-                  final media = await _recordVideo(slot: _slotVehicle);
-                  if (media == null || !mounted) return;
-                  setState(() => _vehicleVideos.add(media));
-                  _startUpload(media, vehicle: true);
-                },
+                onAdd: () => _appendMedia(
+                  slot: _slotVehicle,
+                  video: true,
+                  vehicle: true,
+                  local: _vehicleVideos,
+                  remoteCount: _remoteVehicleMedia
+                      .where((m) => m.isVideo)
+                      .length,
+                  maxItems: 2,
+                ),
                 allowRemove: !_proofLocked,
                 onRemove: (i) => unawaited(
                   _removeLocalMedia(_vehicleVideos, i, vehicle: true),

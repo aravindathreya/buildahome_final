@@ -38,6 +38,23 @@ class ApprovedPo {
   /// Received Material ID (alphanumeric) - same value as web Enter material / details.
   final String receivedMaterialId;
 
+  /// Split indents (one indent -> several generated POs): the server sends one
+  /// entry per PO split. All of them share the same [indentId]; [poNumber] and
+  /// [vendorId] tell them apart. Empty / false for ordinary indents and for
+  /// older servers.
+  final String vendorId;
+  final String poSplitKey;
+  final bool isSplitPo;
+  final int splitIndex;
+  final int splitCount;
+
+  /// Workflow item run of this split's site-proof task (when the server knows it).
+  final String siteProofItemRunId;
+
+  /// Every masked PO PDF of the indent (one per split). Optional - older
+  /// servers only send [maskedPoDocument].
+  final List<MaskedPoDocument> maskedPoDocuments;
+
   const ApprovedPo({
     required this.indentId,
     required this.projectId,
@@ -68,6 +85,13 @@ class ApprovedPo {
     this.isComplete = false,
     this.hasOutstandingSiteProof,
     this.receivedMaterialId = '',
+    this.vendorId = '',
+    this.poSplitKey = '',
+    this.isSplitPo = false,
+    this.splitIndex = 0,
+    this.splitCount = 0,
+    this.siteProofItemRunId = '',
+    this.maskedPoDocuments = const [],
   });
 
   factory ApprovedPo.fromJson(Map<String, dynamic> json) {
@@ -87,6 +111,20 @@ class ApprovedPo {
         Map<String, dynamic>.from(annexureRaw),
       );
       if (candidate.url.trim().isNotEmpty) annexure = candidate;
+    }
+
+    final docsRaw = json['masked_po_documents'];
+    final maskedDocs = <MaskedPoDocument>[];
+    if (docsRaw is List) {
+      final seen = <String>{};
+      for (final row in docsRaw) {
+        if (row is! Map) continue;
+        final candidate =
+            MaskedPoDocument.fromJson(Map<String, dynamic>.from(row));
+        if (!candidate.isMasked || candidate.url.trim().isEmpty) continue;
+        final id = candidate.key.isNotEmpty ? candidate.key : candidate.url;
+        if (seen.add(id)) maskedDocs.add(candidate);
+      }
     }
 
     final materialsRaw = json['materials'];
@@ -141,6 +179,13 @@ class ApprovedPo {
             json['received_material_uid'] ??
             json['material_id'],
       ),
+      vendorId: _asString(json['vendor_id']),
+      poSplitKey: _asString(json['po_split_key']),
+      isSplitPo: _truthy(json['is_split_po']),
+      splitIndex: _asInt(json['split_index']),
+      splitCount: _asInt(json['split_count']),
+      siteProofItemRunId: _asString(json['site_proof_item_run_id']),
+      maskedPoDocuments: maskedDocs,
     );
   }
 
@@ -212,9 +257,24 @@ class ApprovedPo {
   bool get awaitingMaskedDocument =>
       !canViewMaskedDocument && hasPoDocument;
 
+  /// One workflow document per split PO PDF. Falls back to the single
+  /// [workflowDocument] for ordinary indents and older servers.
+  List<WorkflowDocumentUpload> workflowDocuments() {
+    final out = <WorkflowDocumentUpload>[];
+    for (final doc in maskedPoDocuments) {
+      final built = _workflowDocumentFor(doc);
+      if (built != null) out.add(built);
+    }
+    if (out.isNotEmpty) return out;
+    final single = workflowDocument();
+    return single == null ? const [] : [single];
+  }
+
   /// Workflow document row for Documents V1–style inline preview.
-  WorkflowDocumentUpload? workflowDocument() {
-    final doc = maskedPoDocument;
+  WorkflowDocumentUpload? workflowDocument() =>
+      _workflowDocumentFor(maskedPoDocument);
+
+  WorkflowDocumentUpload? _workflowDocumentFor(MaskedPoDocument? doc) {
     if (doc == null || !doc.isMasked || doc.url.trim().isEmpty) return null;
 
     final fileTitle = doc.filename.trim().isNotEmpty
@@ -234,7 +294,9 @@ class ApprovedPo {
       sectionLabel: 'Approved PO',
       categoryLabel: 'Purchase Orders',
       status: statusLabel.isNotEmpty ? statusLabel : 'Approved',
-      taskName: displayPoNumber(),
+      taskName: doc.poNumber.trim().isNotEmpty
+          ? doc.poNumber.trim()
+          : displayPoNumber(),
     );
   }
 }
@@ -256,7 +318,9 @@ class ApprovedPoMaterialLine {
 
   factory ApprovedPoMaterialLine.fromJson(Map<String, dynamic> json) {
     return ApprovedPoMaterialLine(
-      material: _asString(json['material']),
+      material: _asString(
+        json['material'] ?? json['material_name'] ?? json['name'],
+      ),
       quantity: _asString(json['quantity'] ?? json['ordered_quantity']),
       unit: _asString(json['unit']),
       previouslyReceivedQuantity: _asString(
@@ -289,6 +353,10 @@ class MaskedPoDocument {
   final String path;
   final String url;
 
+  /// Set on split POs (one document per generated PO). Optional.
+  final String poNumber;
+  final String vendorName;
+
   const MaskedPoDocument({
     required this.key,
     required this.filename,
@@ -296,6 +364,8 @@ class MaskedPoDocument {
     required this.mimeType,
     required this.path,
     required this.url,
+    this.poNumber = '',
+    this.vendorName = '',
   });
 
   factory MaskedPoDocument.fromJson(Map<String, dynamic> json) {
@@ -306,6 +376,8 @@ class MaskedPoDocument {
       mimeType: _asString(json['mime_type']),
       path: _asString(json['path']),
       url: _asString(json['url']),
+      poNumber: _asString(json['po_number']),
+      vendorName: _asString(json['vendor_name']),
     );
   }
 

@@ -7259,15 +7259,35 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 return;
               }
 
-              final picked = await _pickWorkflowGalleryFile(
-                allowedFormats: uploadSources.imageFormats,
+              final room = !allowMultiple
+                  ? 1
+                  : (maxFiles == null
+                      ? null
+                      : maxFiles - selectedFiles.length);
+              if (room != null && room <= 0) {
+                await _showWorkflowUploadAlert(
+                  context,
+                  message: 'You can add at most $maxFiles files.',
+                );
+                return;
+              }
+              final picked = await _pickWorkflowGalleryFiles(
+                imageFormats: uploadSources.imageFormats,
+                videoFormats: uploadSources.allowVideo
+                    ? uploadSources.videoFormats
+                    : const [],
+                allowMultiple: allowMultiple,
+                limit: room,
+                maxVideoSizeMb:
+                    _intValue(uploadAction['max_video_size_mb']) ?? 50,
+                context: context,
               );
-              if (picked == null) return;
+              if (picked.isEmpty) return;
               setSheetState(() {
                 if (allowMultiple) {
-                  selectedFiles.add(picked);
+                  selectedFiles.addAll(picked);
                 } else {
-                  selectedFiles = [picked];
+                  selectedFiles = [picked.first];
                 }
               });
             }
@@ -7321,7 +7341,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                   _intValue(uploadAction['max_video_duration_seconds']) ?? 60;
               final maxVideoSizeMb =
                   _intValue(uploadAction['max_video_size_mb']) ?? 50;
-              final picked = await _recordWorkflowVideoFile(
+              final picked = await _chooseWorkflowVideoFile(
                 context: context,
                 videoFormats: uploadSources.videoFormats,
                 maxDurationSeconds: maxVideoDuration,
@@ -7894,6 +7914,11 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
       final picked = await _pickWorkflowGalleryFile(
         allowedFormats: uploadSources.imageFormats,
+        videoFormats: uploadSources.allowVideo
+            ? uploadSources.videoFormats
+            : const [],
+        maxVideoSizeMb: _intValue(uploadAction['max_video_size_mb']) ?? 50,
+        context: context,
       );
       if (picked == null) return;
       setSheetState(() {
@@ -7951,7 +7976,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
           _intValue(uploadAction['max_video_duration_seconds']) ?? 60;
       final maxVideoSizeMb =
           _intValue(uploadAction['max_video_size_mb']) ?? 50;
-      final picked = await _recordWorkflowVideoFile(
+      final picked = await _chooseWorkflowVideoFile(
         context: context,
         videoFormats: uploadSources.videoFormats,
         maxDurationSeconds: maxVideoDuration,
@@ -9567,7 +9592,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 linesNeedingQuantity: linesNeedingQuantity,
                 quantityUnits: quantityUnits.isNotEmpty
                     ? quantityUnits
-                    : const ['', 'Bags', 'CFT', 'CUM', 'Kg', 'MT', 'Nos'],
+                    : const ['', 'Bags', 'CFT', 'CUM', 'Kg', 'MT', 'Nos', 'Units'],
                 allowUserAddedLines: allowUserAddedLines,
                 userAddedLinesLabel: userAddedLinesLabel,
                 indentEnabled: indentEnabled,
@@ -14168,7 +14193,7 @@ Future<http.MultipartFile> _workflowUploadMultipartFile(
 Future<_SelectedUploadFile> _finalizeVideoUploadFile({
   required String sourcePath,
   required String sourceName,
-  required double durationSeconds,
+  double? durationSeconds,
   required List<String> videoFormats,
 }) async {
   final normalizedFormats = _normalizeAllowedFormats(videoFormats);
@@ -14196,21 +14221,165 @@ Future<_SelectedUploadFile> _finalizeVideoUploadFile({
   );
 }
 
+Future<List<_SelectedUploadFile>> _pickWorkflowGalleryFiles({
+  required List<String> imageFormats,
+  List<String> videoFormats = const [],
+  bool allowMultiple = false,
+  int? limit,
+  int maxVideoSizeMb = 50,
+  BuildContext? context,
+}) async {
+  final images = _normalizeAllowedFormats(imageFormats);
+  final videos = _normalizeAllowedFormats(videoFormats);
+  if (images.isEmpty && videos.isEmpty) return const [];
+
+  final picker = ImagePicker();
+  final List<XFile> picked;
+  if (videos.isNotEmpty && images.isNotEmpty) {
+    picked = await picker.pickMultipleMedia(
+      imageQuality: 85,
+      limit: allowMultiple ? limit : 1,
+      requestFullMetadata: false,
+    );
+  } else if (videos.isNotEmpty) {
+    picked = await picker.pickMultiVideo(
+      limit: allowMultiple ? limit : 1,
+    );
+  } else if (allowMultiple) {
+    picked = await picker.pickMultiImage(
+      imageQuality: 85,
+      limit: limit,
+      requestFullMetadata: false,
+    );
+  } else {
+    final one = await picker.pickImage(
+      source: ImageSource.gallery,
+      imageQuality: 85,
+      requestFullMetadata: false,
+    );
+    picked = one == null ? <XFile>[] : <XFile>[one];
+  }
+
+  final out = <_SelectedUploadFile>[];
+  for (final file in picked) {
+    if (limit != null && out.length >= limit) break;
+    final name = file.name.trim().isNotEmpty
+        ? file.name
+        : file.path.split(Platform.pathSeparator).last;
+    final isVideo = (videos.isNotEmpty && images.isEmpty) ||
+        _looksLikeVideo(name) ||
+        _looksLikeVideo(file.path);
+    if (isVideo) {
+      if (videos.isEmpty) continue;
+      final namedVideo = _isAllowedUploadFormat(name, videos) ||
+          _isAllowedUploadFormat(file.path, videos);
+      // A video-only gallery pick can return a file whose name has no
+      // extension. Finalize renames those to an allowed video type.
+      if (images.isNotEmpty && !namedVideo) continue;
+      final fileSize = await File(file.path).length();
+      final maxBytes = maxVideoSizeMb * 1024 * 1024;
+      if (fileSize > maxBytes) {
+        if (context != null && context.mounted) {
+          await _showWorkflowUploadAlert(
+            context,
+            message: 'Video must be $maxVideoSizeMb MB or smaller.',
+            title: 'Upload failed',
+          );
+        }
+        continue;
+      }
+      out.add(
+        await _finalizeVideoUploadFile(
+          sourcePath: file.path,
+          sourceName: name,
+          videoFormats: videos,
+        ),
+      );
+      continue;
+    }
+    if (images.isEmpty || !_isAllowedUploadFormat(name, images)) continue;
+    out.add(_SelectedUploadFile(path: file.path, name: name));
+  }
+  return out;
+}
+
 Future<_SelectedUploadFile?> _pickWorkflowGalleryFile({
   required List<String> allowedFormats,
+  List<String> videoFormats = const [],
+  int maxVideoSizeMb = 50,
+  BuildContext? context,
 }) async {
-  final normalized = _normalizeAllowedFormats(allowedFormats);
-  final profile = _classifyAllowedFormats(normalized);
-  final imageExtensions = profile.imageExtensionsFrom(normalized);
-  if (imageExtensions.isEmpty) return null;
+  final files = await _pickWorkflowGalleryFiles(
+    imageFormats: allowedFormats,
+    videoFormats: videoFormats,
+    allowMultiple: false,
+    limit: 1,
+    maxVideoSizeMb: maxVideoSizeMb,
+    context: context,
+  );
+  return files.isEmpty ? null : files.first;
+}
 
-  final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
-  if (picked == null) return null;
-  final name = picked.name.trim().isNotEmpty
-      ? picked.name
-      : picked.path.split(Platform.pathSeparator).last;
-  if (!_isAllowedUploadFormat(name, allowedFormats)) return null;
-  return _SelectedUploadFile(path: picked.path, name: name);
+Future<_SelectedUploadFile?> _chooseWorkflowVideoFile({
+  required BuildContext context,
+  required List<String> videoFormats,
+  int maxDurationSeconds = 60,
+  int maxSizeMb = 50,
+}) async {
+  if (context is! Element || !context.mounted) return null;
+  final source = await showModalBottomSheet<ImageSource>(
+    context: context,
+    backgroundColor: AppTheme.darkBackgroundSecondary,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (sheetContext) {
+      return SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                'Add video',
+                style: TextStyle(fontWeight: FontWeight.w800),
+              ),
+              subtitle: Text(
+                'Record a new video, or choose one from your gallery.',
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam_outlined),
+              title: const Text('Record video'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.video_library_outlined),
+              title: const Text('Choose from gallery'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+  if (source == null || !context.mounted) return null;
+  if (source == ImageSource.camera) {
+    return _recordWorkflowVideoFile(
+      context: context,
+      videoFormats: videoFormats,
+      maxDurationSeconds: maxDurationSeconds,
+      maxSizeMb: maxSizeMb,
+    );
+  }
+  final picked = await _pickWorkflowGalleryFiles(
+    imageFormats: const [],
+    videoFormats: videoFormats,
+    allowMultiple: false,
+    limit: 1,
+    maxVideoSizeMb: maxSizeMb,
+    context: context,
+  );
+  return picked.isEmpty ? null : picked.first;
 }
 
 Future<_SelectedUploadFile?> _pickWorkflowDocumentFile({
@@ -15034,13 +15203,19 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
               );
               return;
             }
-            final picked = await _pickWorkflowGalleryFile(
-              allowedFormats: uploadSources.imageFormats.isNotEmpty
+            final room = maxFiles - selectedFiles.length;
+            final picked = await _pickWorkflowGalleryFiles(
+              imageFormats: uploadSources.imageFormats.isNotEmpty
                   ? uploadSources.imageFormats
                   : List<String>.from(_indentPoImageFormats),
+              videoFormats: uploadSources.allowVideo ? videoFormats : const [],
+              allowMultiple: true,
+              limit: room,
+              maxVideoSizeMb: maxVideoSizeMb,
+              context: context,
             );
-            if (picked == null || !sheetContext.mounted) return;
-            setSheetState(() => selectedFiles.add(picked));
+            if (picked.isEmpty || !sheetContext.mounted) return;
+            setSheetState(() => selectedFiles.addAll(picked));
           }
 
           Future<void> recordVideo() async {
@@ -15051,7 +15226,7 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
               );
               return;
             }
-            final recorded = await _recordWorkflowVideoFile(
+            final recorded = await _chooseWorkflowVideoFile(
               context: context,
               videoFormats: videoFormats,
               maxDurationSeconds: maxVideoDuration,
@@ -15077,7 +15252,7 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
             if (kind == _IndentPoSiteProofKind.video && selectedFiles.isEmpty) {
               await _showWorkflowUploadAlert(
                 context,
-                message: 'Please record a video.',
+                message: 'Please add a video.',
               );
               return;
             }
@@ -16368,7 +16543,7 @@ class _UserChecklistFollowupSheetState
   }
 
   Future<void> _pickVideo(String itemId) async {
-    final picked = await _recordWorkflowVideoFile(
+    final picked = await _chooseWorkflowVideoFile(
       context: context,
       videoFormats: widget.uploadSources.videoFormats,
     );
@@ -19301,7 +19476,7 @@ class _UserChecklistSheetState extends State<_UserChecklistSheet> {
   }
 
   Future<void> _pickVideo(_UserChecklistRow row) async {
-    final picked = await _recordWorkflowVideoFile(
+    final picked = await _chooseWorkflowVideoFile(
       context: context,
       videoFormats: widget.uploadSources.videoFormats,
       maxDurationSeconds: widget.maxVideoDurationSeconds,

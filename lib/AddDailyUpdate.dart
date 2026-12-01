@@ -520,73 +520,6 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
     }
   }
 
-  Future<void> _showImageSourceDialog() async {
-    if (!mounted) return;
-    
-    await showDialog(
-      context: context,
-      builder: (BuildContext context) {
-        return AlertDialog(
-          backgroundColor: AppTheme.darkBackgroundSecondary,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text(
-            'Select Image Source',
-            style: TextStyle(
-              color: AppTheme.darkTextPrimary,
-              fontWeight: FontWeight.w800,
-              fontSize: 17,
-            ),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: AppTheme.darkBackgroundPrimaryLight,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(Icons.photo_camera_rounded, color: AppTheme.darkTextPrimary, size: 20),
-                ),
-                title: Text(
-                  'Take Photo',
-                  style: TextStyle(color: AppTheme.darkTextPrimary, fontWeight: FontWeight.w700),
-                ),
-                onTap: () {
-                  Navigator.pop(context);
-                  _takePhotoFromCamera();
-                },
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: AppTheme.darkBackgroundPrimaryLight,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(Icons.photo_library_rounded, color: AppTheme.darkTextPrimary, size: 20),
-                ),
-                title: Text(
-                  'Choose from Gallery',
-                  style: TextStyle(color: AppTheme.darkTextPrimary, fontWeight: FontWeight.w700),
-                ),
-                onTap: () {
-                  Navigator.pop(context);
-                  _selectPicturesFromGallery();
-                },
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
   Future<void> _takePhotoFromCamera() async {
     try {
       if (!mounted) return;
@@ -708,112 +641,8 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
     }
   }
 
-  Future<void> _selectPicturesFromGallery() async {
-    try {
-      if (!mounted) return;
-
-      // Do not pre-check Permission.photos — the system gallery picker handles
-      // access, and a strict photos check incorrectly fails for Limited Access.
-      final picker = ImagePicker();
-      // Avoid picker-side resize so EXIF orientation is preserved for baking.
-      final pickedFiles = await picker.pickMultiImage(
-        imageQuality: 95,
-        requestFullMetadata: true,
-      );
-
-      if (pickedFiles.isEmpty) {
-        // User cancelled or no files selected
-        return;
-      }
-
-      if (!mounted) return;
-
-      // Normalize orientation + resize for each selected image
-      int successCount = 0;
-      for (var i = 0; i < pickedFiles.length; i++) {
-        try {
-          final success = await processSelectedPicture(pickedFiles[i]).timeout(
-            const Duration(seconds: 30),
-            onTimeout: () {
-              print('[AddDailyUpdate] Image processing timeout for image ${i + 1}');
-              return false;
-            },
-          );
-          if (success) {
-            successCount++;
-          }
-        } catch (e) {
-          print('[AddDailyUpdate] Error processing image ${i + 1}: $e');
-        }
-      }
-
-      if (!mounted) return;
-
-      if (successCount > 0) {
-        if (mounted) {
-          setState(() {
-            attachPictureButtonText = "Add more pictures";
-          });
-        }
-
-        if (successCount < pickedFiles.length && mounted) {
-          // Some images failed to process
-          await Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => FullScreenMessage(
-                title: 'Partial Success',
-                message: '$successCount of ${pickedFiles.length} image(s) were added successfully.',
-                icon: Icons.warning_amber_rounded,
-                iconColor: Colors.orange,
-                buttonText: 'OK',
-                onButtonPressed: () => Navigator.pop(context),
-              ),
-            ),
-          );
-        }
-      } else {
-        if (!mounted) return;
-        // All images failed
-        await Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => FullScreenMessage(
-              title: 'Error',
-              message: 'Failed to process the images. Please try again.',
-              icon: Icons.error_outline,
-              iconColor: Colors.red,
-              buttonText: 'OK',
-              onButtonPressed: () => Navigator.pop(context),
-            ),
-          ),
-        );
-      }
-    } catch (e) {
-      print('[AddDailyUpdate] Error selecting pictures: $e');
-      if (!mounted) return;
-      
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (context) => FullScreenMessage(
-            title: 'Error',
-            message: userFacingError(
-              e,
-              fallback: 'An error occurred while selecting images.',
-            ),
-            icon: Icons.error_outline,
-            iconColor: Colors.red,
-            buttonText: 'OK',
-            onButtonPressed: () => Navigator.pop(context),
-          ),
-        ),
-      );
-    }
-  }
-
   Future<void> selectPicturesFromPhone() async {
-    await _showImageSourceDialog();
+    await _takePhotoFromCamera();
   }
 
   List<String> _getStepTitles() {
@@ -1598,7 +1427,7 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
             Icons.add_a_photo_rounded,
             isCompleted: selectedPictures.isNotEmpty,
             instruction:
-                'Add photos of the work completed today. You can take new photos or select from your gallery',
+                'Add photos of the work completed today. Take a new photo with the camera',
           ),
           const SizedBox(height: 18),
           InkWell(
@@ -1638,7 +1467,7 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
                         ),
                         const SizedBox(height: 3),
                         const Text(
-                          'Camera or gallery',
+                          'Camera only',
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w500,

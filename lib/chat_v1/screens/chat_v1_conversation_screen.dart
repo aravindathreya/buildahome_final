@@ -1454,7 +1454,6 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     await Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => DprScreen(
         title: 'DLR / DPR',
-        readOnly: true,
         projectId: projectId,
       ),
     ));

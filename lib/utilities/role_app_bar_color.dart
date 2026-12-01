@@ -25,6 +25,7 @@ class RoleAppBarColor {
     'Junior Site Inspect': Color(0xFF2C3E2D),
     'Soil Engineer': Color(0xFF314232),
     'MEP Head': Color(0xFF1A3550),
+    'Assistant Manager MEP': Color(0xFF1A3550),
     'Electrical Designer': Color(0xFF1F3F5C),
     'MEP Designer': Color(0xFF24455F),
     'PHE Designer': Color(0xFF284B62),

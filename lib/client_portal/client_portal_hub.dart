@@ -1,5 +1,6 @@
 import '../models/workflow_document.dart';
 import '../services/document_role_access.dart';
+import '../services/office_documents_service.dart';
 import '../services/receipts_agreements_service.dart';
 import '../services/workflow_document_service.dart';
 import 'client_portal_document_ui.dart';
@@ -34,6 +35,7 @@ class ClientPortalHubItem {
     this.journeyKey,
     this.category,
     this.erpReceipts,
+    this.erpOfficeDocuments,
   });
 
   final String id;
@@ -50,7 +52,13 @@ class ClientPortalHubItem {
   /// workflow-documents library.
   final ReceiptsAgreementsResult? erpReceipts;
 
+  /// Set when this Office Documents row is backed by the ERP
+  /// GET /api/mobile/project/<id>/office_documents list.
+  final OfficeDocumentsResult? erpOfficeDocuments;
+
   bool get isErpReceipts => erpReceipts != null;
+
+  bool get isErpOfficeDocuments => erpOfficeDocuments != null;
 
   bool get isPinnedSpecial =>
       kind == ClientPortalHubKind.kyc ||
@@ -63,6 +71,29 @@ class ClientPortalHubItem {
       kind == ClientPortalHubKind.sitePrep ||
       kind == ClientPortalHubKind.demolition ||
       kind == ClientPortalHubKind.inspection;
+}
+
+/// True when the Client Portal API answered that this account has no Sales
+/// SOP project ("No project linked to this client", HTTP 404). Old
+/// (non-Sales-SOP) clients always get this: the portal looks the client up on
+/// `sales_sop`, which they do not have.
+bool isNoSopProjectMessage(String? message) =>
+    (message ?? '').toLowerCase().contains('no project');
+
+/// Hub rows an old (non-Sales-SOP) client can open. They are keyed by the
+/// ERP `project_id` the legacy home already uses. KYC and the Site steps need
+/// a Sales SOP and are dropped.
+List<ClientPortalHubItem> legacyProjectHubItems(
+  List<ClientPortalHubItem> items,
+) {
+  return items
+      .where(
+        (item) =>
+            item.kind == ClientPortalHubKind.officeDocuments ||
+            item.kind == ClientPortalHubKind.receipts ||
+            item.kind == ClientPortalHubKind.catalog,
+      )
+      .toList();
 }
 
 bool isPinnedClientPortalCategory(WorkflowDocumentCategory category) {
@@ -207,14 +238,16 @@ bool roleCanSeeClientPortalKyc(String? role) => roleCanSeeForMeKyc(role);
 /// Project Coordinator and APC use their own For me rows.
 ///
 /// [erpReceipts] is the ERP Receipts and Agreements result for the project.
-/// When it loaded, it replaces the library's receipts row: shown when
-/// `canView && total > 0`, hidden otherwise. When it is null (not loaded yet
+/// When it loaded, it replaces the library's receipts row and is shown when
+/// `canView` (including an empty list). When it is null (not loaded yet
 /// or the request failed) the library-based row is used as before.
+/// [erpOfficeDocuments] does the same for Office Documents / approved DOCs.
 List<ClientPortalHubItem> buildClientPortalHubItems(
   WorkflowDocumentLibrary? library, {
   bool includeKyc = true,
   String? role,
   ReceiptsAgreementsResult? erpReceipts,
+  OfficeDocumentsResult? erpOfficeDocuments,
 }) {
   final items = <ClientPortalHubItem>[];
   final visibilityRole = catalogVisibilityRole(role);
@@ -240,57 +273,73 @@ List<ClientPortalHubItem> buildClientPortalHubItems(
     );
   }
 
-  final officeCategory = library == null
-      ? null
-      : _categoryForJourneyOrLabel(
-          library,
-          ClientJourneyKeys.officeDocuments,
-          _labelIsOfficeDocuments,
-        );
-  if (officeCategory != null &&
-      !siteEngineerHidesForMeDocument(
+  final canSeeOffice = !siteEngineerHidesForMeDocument(
         role: role,
-        categoryId: officeCategory.id,
-        categoryLabel: officeCategory.label,
-        journeyKey: officeCategory.clientJourneyKey ??
-            ClientJourneyKeys.officeDocuments,
-        libraryGroupKey: officeCategory.libraryGroupKey,
+        categoryId: 'office_documents',
+        categoryLabel: 'Office Documents',
+        journeyKey: ClientJourneyKeys.officeDocuments,
+        libraryGroupKey: 'office_documents',
       ) &&
       (visibilityRole == null ||
           visibilityRole.trim().isEmpty ||
           documentAccessForRole(
             role: visibilityRole,
             kind: ForMeDocKind.officeDocuments,
-          ).view)) {
-    final category = officeCategory;
-    final visual = category != null
-        ? categoryVisualForCategory(category)
-        : categoryVisualFor(
-            journeyKey: ClientJourneyKeys.officeDocuments,
-            label: 'Documents',
-          );
-    items.add(
-      ClientPortalHubItem(
-        id: 'office_documents',
-        title: category?.label.isNotEmpty == true ? category!.label : 'Documents',
-        subtitle: category != null
-            ? catalogCategorySubtitle(category)
-            : visual.subtitle,
-        kind: ClientPortalHubKind.officeDocuments,
-        visual: visual,
-        badgeCount: _badgeForPinnedCategory(
-          library!,
-          ClientJourneyKeys.officeDocuments,
-          category,
-        ),
+          ).view);
+
+  if (erpOfficeDocuments != null) {
+    if (erpOfficeDocuments.canView && canSeeOffice) {
+      final visual = categoryVisualFor(
         journeyKey: ClientJourneyKeys.officeDocuments,
-        category: category,
-      ),
-    );
+        label: 'Office Documents',
+      );
+      items.add(
+        ClientPortalHubItem(
+          id: 'office_documents',
+          title: 'Office Documents',
+          subtitle: erpOfficeDocuments.total > 0
+              ? '${erpOfficeDocuments.total} document${erpOfficeDocuments.total == 1 ? '' : 's'}'
+              : 'Project documents and approved DOCs',
+          kind: ClientPortalHubKind.officeDocuments,
+          visual: visual,
+          badgeCount: erpOfficeDocuments.total,
+          journeyKey: ClientJourneyKeys.officeDocuments,
+          erpOfficeDocuments: erpOfficeDocuments,
+        ),
+      );
+    }
+  } else {
+    final officeCategory = library == null
+        ? null
+        : _categoryForJourneyOrLabel(
+            library,
+            ClientJourneyKeys.officeDocuments,
+            _labelIsOfficeDocuments,
+          );
+    if (officeCategory != null && canSeeOffice) {
+      final category = officeCategory;
+      final visual = categoryVisualForCategory(category);
+      items.add(
+        ClientPortalHubItem(
+          id: 'office_documents',
+          title: category.label.isNotEmpty ? category.label : 'Documents',
+          subtitle: catalogCategorySubtitle(category),
+          kind: ClientPortalHubKind.officeDocuments,
+          visual: visual,
+          badgeCount: _badgeForPinnedCategory(
+            library!,
+            ClientJourneyKeys.officeDocuments,
+            category,
+          ),
+          journeyKey: ClientJourneyKeys.officeDocuments,
+          category: category,
+        ),
+      );
+    }
   }
 
   if (erpReceipts != null) {
-    if (erpReceipts.canView && erpReceipts.total > 0) {
+    if (erpReceipts.canView) {
       items.add(
         ClientPortalHubItem(
           id: 'receipts_and_agreements',
