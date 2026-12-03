@@ -122,7 +122,6 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
     try {
       await ProjectPickerScreen.selectProject(row.project);
       if (!mounted) return;
-      final summary = row.summary;
       await Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => ChatV1App.openQuick(
@@ -130,10 +129,6 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
             project: row.project,
             withSplash: false,
             title: row.name,
-            openConversation: (summary?.unread ?? 0) > 0 &&
-                    summary!.conversation.isNotEmpty
-                ? summary.conversation
-                : null,
           ),
         ),
       );
@@ -258,7 +253,7 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
                 padding: const EdgeInsets.only(right: 14),
                 child: Cv1Badge(
                   label: '$total unread',
-                  color: ChatV1Theme.unread,
+                  color: AppTheme.accentBlue,
                 ),
               );
             },
@@ -270,16 +265,7 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
 
   Widget _tile(BuildContext context, _ProjectRow row) {
     final unread = row.summary?.unread ?? 0;
-    final preview = row.summary?.preview ?? '';
-    final subtitle = preview.isNotEmpty
-        ? preview
-        : row.client.isNotEmpty
-            ? row.client
-            // Only claim "no messages" when summaries loaded and this project
-            // has no chat activity at all; otherwise leave the line blank.
-            : (row.summary == null && _store.byKey.value.isNotEmpty)
-                ? 'No messages yet'
-                : '';
+    final hasActivity = row.summary?.hasActivity == true;
     final accent = _accents[row.name.hashCode.abs() % _accents.length];
     final initial = row.name.trim().isEmpty ? '?' : row.name.trim()[0];
 
@@ -294,63 +280,58 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
               Cv1Avatar(initials: initial.toUpperCase(), color: accent),
               const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            row.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: ChatV1Theme.text(context),
-                              fontWeight: FontWeight.w600,
-                              fontSize: 16,
-                            ),
-                          ),
-                        ),
-                        if (row.summary?.hasActivity == true)
-                          Text(
-                            ChatV1Utils.timeAgo(row.summary!.activityAt),
-                            style: TextStyle(
-                              color: unread > 0
-                                  ? ChatV1Theme.unread
-                                  : ChatV1Theme.textMuted(context),
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: unread > 0
-                                  ? ChatV1Theme.text(context)
-                                  : ChatV1Theme.textSecondary(context),
-                              fontSize: 14,
-                              fontWeight:
-                                  unread > 0 ? FontWeight.w600 : FontWeight.w400,
-                            ),
-                          ),
-                        ),
-                        if (unread > 0) ...[
-                          const SizedBox(width: 6),
-                          Cv1UnreadBadge(count: unread),
-                        ],
-                      ],
-                    ),
-                  ],
+                child: Text(
+                  row.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: ChatV1Theme.text(context),
+                    fontWeight: FontWeight.w600,
+                    fontSize: 16,
+                  ),
                 ),
               ),
+              if (hasActivity || unread > 0) ...[
+                const SizedBox(width: 10),
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (hasActivity)
+                      Text(
+                        ChatV1Utils.timeAgo(row.summary!.activityAt),
+                        style: TextStyle(
+                          color: unread > 0
+                              ? AppTheme.accentBlue
+                              : ChatV1Theme.textMuted(context),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    if (unread > 0) ...[
+                      if (hasActivity) const SizedBox(height: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppTheme.accentBlue,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '$unread Unread',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
             ],
           ),
         ),

@@ -21,6 +21,7 @@ import 'NotesAndComments.dart';
 import 'indents_screen.dart';
 import 'indent_proof.dart';
 import 'models/approved_po.dart';
+import 'models/multi_material_site_proof.dart';
 import 'services/api_base.dart';
 import 'services/location_service.dart';
 import 'services/client_portal_service.dart';
@@ -34,6 +35,7 @@ import 'services/capture_time.dart';
 import 'services/camera_capture_recovery.dart';
 import 'services/camera_permission.dart';
 import 'services/mobile_live_test_workflow.dart';
+import 'services/multi_material_site_proof_service.dart';
 import 'site_proof_multi/multi_material_site_proof_screen.dart';
 import 'widgets/searchable_select.dart';
 import 'services/session_manager.dart';
@@ -44,6 +46,7 @@ import 'indent_task_material.dart';
 import 'widgets/indent_site_proof_summary_card.dart';
 import 'widgets/location_required_dialog.dart';
 import 'widgets/modern_task_card.dart';
+import 'widgets/site_proof_partial_delivery_dialogs.dart';
 import 'widgets/themed_scaffold.dart';
 import 'widgets/skeleton_loader.dart';
 import 'Payments.dart';
@@ -3145,6 +3148,7 @@ class _TaskCardState extends State<_TaskCard> {
             task: task,
             actions: indentPoSiteProofActions(_workflowActions),
             onOpen: () => _openIndentSiteProofScreen(),
+            onCloseTask: _closePartialIndentSiteProofTask,
           ),
         ] else if (workflowActions.isNotEmpty) ...[
           const SizedBox(height: 10),
@@ -3305,6 +3309,54 @@ class _TaskCardState extends State<_TaskCard> {
     );
     if (!mounted) return;
     await _handleWorkflowActionCompleted();
+  }
+
+  Future<void> _closePartialIndentSiteProofTask(String remainingLabel) async {
+    final confirmed = await showCloseDeliveryTaskDialog(
+      context,
+      remainingSummary: remainingLabel,
+    );
+    if (!confirmed || !mounted) return;
+
+    final taskId = _task['id']?.toString().trim() ?? '';
+    final runId = _resolvedWorkflowItemRunIdFromTask(_task);
+    final indentId = indentProofIndentId(_task)?.trim() ??
+        _task['indent_id']?.toString().trim() ??
+        '';
+
+    try {
+      final completeAction = _findSwipeCompleteAction(_workflowActions);
+      final completeActionId = completeAction?['id']?.toString().trim();
+      await MultiMaterialSiteProofService().closeDeliveryTask(
+        itemRunId: runId,
+        taskId: taskId,
+        actionId: completeActionId,
+      );
+      await SiteProofPartialDeliveryStore.clear(
+        taskId: taskId,
+        itemRunId: runId,
+        indentId: indentId,
+      );
+      if (taskId.isNotEmpty) {
+        await widget.onWorkflowTaskFinished?.call(taskId);
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Delivery task closed and marked as completed.'),
+          backgroundColor: Colors.green,
+        ),
+      );
+      await _handleWorkflowActionCompleted();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(userFacingError(e)),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
   }
 
   Map<String, dynamic>? _findSwipeCompleteAction(
@@ -3608,12 +3660,7 @@ class _TaskCardState extends State<_TaskCard> {
   List<String> get _uploadedPhotos => _taskUploadedPhotoUrls(_task);
 
   String _formatDate(String value) {
-    try {
-      final parsed = DateTime.parse(value);
-      return DateFormat('dd MMM yyyy, hh:mm a').format(parsed);
-    } catch (_) {
-      return value;
-    }
+    return formatErpCreatedAtIst(value);
   }
 }
 
@@ -4837,29 +4884,324 @@ class _IndentReviewApproveLaunchCard extends StatelessWidget {
   }
 }
 
-class _IndentSiteProofLaunchCard extends StatelessWidget {
+class _IndentSiteProofLaunchCard extends StatefulWidget {
   final Map<String, dynamic> task;
   final List<Map<String, dynamic>> actions;
   final Future<void> Function() onOpen;
+  final Future<void> Function(String remainingLabel)? onCloseTask;
 
   const _IndentSiteProofLaunchCard({
     required this.task,
     required this.actions,
     required this.onOpen,
+    this.onCloseTask,
   });
 
   @override
+  State<_IndentSiteProofLaunchCard> createState() =>
+      _IndentSiteProofLaunchCardState();
+}
+
+class _IndentSiteProofLaunchCardState
+    extends State<_IndentSiteProofLaunchCard> {
+  static final Map<String, List<MultiMaterialLine>> _sessionCache = {};
+  String? _remainingLabel;
+  List<MultiMaterialLine> _sessionMaterials = const [];
+  bool _closing = false;
+
+  String _fmtNum(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+  @override
+  void initState() {
+    super.initState();
+    _remainingLabel = SiteProofPartialDeliveryStore.extractFromTask(widget.task);
+    _loadRemaining();
+  }
+
+  @override
+  void didUpdateWidget(covariant _IndentSiteProofLaunchCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final direct = SiteProofPartialDeliveryStore.extractFromTask(widget.task);
+    if (direct != null && direct.isNotEmpty) {
+      _remainingLabel = direct;
+    }
+    _loadRemaining();
+  }
+
+  String _partialRemainingFromMaterials(List<MultiMaterialLine> materials) {
+    var hasAnyReceived = false;
+    final parts = <String>[];
+    for (final m in materials) {
+      final ordered = double.tryParse(m.orderedQuantity.trim());
+      final prev = double.tryParse(m.previouslyReceivedQuantity.trim()) ?? 0;
+      if (prev > 0.0001) hasAnyReceived = true;
+      var rem = double.tryParse(m.remainingQuantity.trim());
+      if (rem == null && ordered != null) {
+        rem = (ordered - prev).clamp(0.0, double.infinity);
+      }
+      if (rem == null || rem <= 0.0001) continue;
+      final unit = m.unit.trim();
+      final qtyStr = _fmtNum(rem);
+      if (materials.length > 1 && m.material.trim().isNotEmpty) {
+        parts.add('${m.material.trim()}: $qtyStr $unit'.trim());
+      } else {
+        parts.add('$qtyStr $unit'.trim());
+      }
+    }
+    if (!hasAnyReceived || parts.isEmpty) return '';
+    return parts.join(', ');
+  }
+
+  String? _buildItemOverride(String remaining) {
+    if (_sessionMaterials.isEmpty) return null;
+    final formatted = <String>[];
+    for (final m in _sessionMaterials) {
+      final name = m.material.trim();
+      final ordered = double.tryParse(m.orderedQuantity.trim());
+      final prev = double.tryParse(m.previouslyReceivedQuantity.trim());
+      var rem = double.tryParse(m.remainingQuantity.trim());
+      if (rem == null && ordered != null && prev != null) {
+        rem = (ordered - prev).clamp(0.0, double.infinity);
+      }
+      final unit = m.unit.trim();
+      if (ordered != null && prev != null && prev > 0) {
+        final remPart = rem != null && rem > 0.0001
+            ? ' (${_fmtNum(rem)} $unit remaining)'.replaceAll('  ', ' ')
+            : '';
+        formatted.add(
+          '$name · ${_fmtNum(prev)} / ${_fmtNum(ordered)} $unit received$remPart'
+              .trim(),
+        );
+      } else if (name.isNotEmpty) {
+        formatted.add('$name ${m.orderedQuantity.trim()} $unit'.trim());
+      }
+    }
+    return formatted.isEmpty ? null : formatted.join('\n');
+  }
+
+  Future<void> _loadRemaining() async {
+    final taskId = widget.task['id']?.toString().trim();
+    final runId = _resolvedWorkflowItemRunIdFromTask(widget.task);
+    final indentId = indentProofIndentId(widget.task)?.trim() ??
+        widget.task['indent_id']?.toString().trim();
+    final vendorId = indentSiteProofTaskVendorId(widget.task)?.trim() ?? '';
+
+    final direct = SiteProofPartialDeliveryStore.extractFromTask(widget.task);
+    if (direct != null && direct.isNotEmpty) {
+      if (mounted && _remainingLabel != direct) {
+        setState(() => _remainingLabel = direct);
+      }
+    } else {
+      final cached = await SiteProofPartialDeliveryStore.loadRemaining(
+        taskId: taskId,
+        itemRunId: runId,
+        indentId: indentId,
+      );
+      if (mounted && cached != null && cached.isNotEmpty && _remainingLabel != cached) {
+        setState(() => _remainingLabel = cached);
+      }
+    }
+
+    if (indentId == null || indentId.isEmpty) return;
+    final cacheKey = '$indentId|$runId|$vendorId';
+    final cachedSession = _sessionCache[cacheKey];
+    if (cachedSession != null) {
+      final rem = _partialRemainingFromMaterials(cachedSession);
+      if (mounted) {
+        setState(() {
+          _sessionMaterials = cachedSession;
+          if (rem.isNotEmpty) _remainingLabel = rem;
+        });
+      }
+      return;
+    }
+
+    try {
+      final session = await MultiMaterialSiteProofService().fetchSession(
+        indentId: indentId,
+        itemRunId: runId.isEmpty ? null : runId,
+        vendorId: vendorId.isEmpty ? null : vendorId,
+      );
+      _sessionCache[cacheKey] = session.materials;
+      final rem = _partialRemainingFromMaterials(session.materials);
+      if (rem.isNotEmpty) {
+        await SiteProofPartialDeliveryStore.saveRemaining(
+          taskId: taskId,
+          itemRunId: runId,
+          indentId: indentId,
+          remainingLabel: rem,
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _sessionMaterials = session.materials;
+        if (rem.isNotEmpty) _remainingLabel = rem;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _handleOpen() async {
+    final runId = _resolvedWorkflowItemRunIdFromTask(widget.task);
+    final indentId = indentProofIndentId(widget.task)?.trim() ??
+        widget.task['indent_id']?.toString().trim() ??
+        '';
+    final vendorId = indentSiteProofTaskVendorId(widget.task)?.trim() ?? '';
+    await widget.onOpen();
+    _sessionCache.remove('$indentId|$runId|$vendorId');
+    if (mounted) _loadRemaining();
+  }
+
+  Future<void> _handleClose(String remaining) async {
+    if (_closing || widget.onCloseTask == null) return;
+    setState(() => _closing = true);
+    try {
+      final runId = _resolvedWorkflowItemRunIdFromTask(widget.task);
+      final indentId = indentProofIndentId(widget.task)?.trim() ??
+          widget.task['indent_id']?.toString().trim() ??
+          '';
+      final vendorId = indentSiteProofTaskVendorId(widget.task)?.trim() ?? '';
+      _sessionCache.remove('$indentId|$runId|$vendorId');
+      await widget.onCloseTask!(remaining);
+    } finally {
+      if (mounted) setState(() => _closing = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final doneCount =
-        actions.where((action) => _indentPoStepDone(task, action)).length;
+    final remaining = (_remainingLabel ?? '').trim();
+    if (remaining.isNotEmpty) {
+      const accent = AppTheme.accentBlue;
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      final tintBg = accent.withValues(alpha: isDark ? 0.16 : 0.08);
+      final iconBg = accent.withValues(alpha: isDark ? 0.24 : 0.14);
+      final highlightColor = isDark ? const Color(0xFFC4B5FD) : accent;
+      final itemOverride = _buildItemOverride(remaining);
+
+      return IndentSiteProofSummaryCard.fromTask(
+        task: itemOverride == null
+            ? widget.task
+            : <String, dynamic>{
+                ...widget.task,
+                'spawn_meta': <String, dynamic>{
+                  if (widget.task['spawn_meta'] is Map)
+                    ...Map<String, dynamic>.from(
+                      widget.task['spawn_meta'] as Map,
+                    ),
+                  'material': itemOverride,
+                  'quantity_label': '',
+                },
+              },
+        buttonLabel: 'Upload remaining delivery proof',
+        buttonIcon: Icons.upload_outlined,
+        onPressed: _closing ? null : _handleOpen,
+        banner: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          decoration: BoxDecoration(
+            color: tintBg,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: iconBg,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.inventory_2_outlined,
+                  size: 19,
+                  color: highlightColor,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    RichText(
+                      text: TextSpan(
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.textPrimary,
+                        ),
+                        children: [
+                          const TextSpan(text: 'Remaining quantity: '),
+                          TextSpan(
+                            text: remaining,
+                            style: TextStyle(
+                              color: highlightColor,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Delivery is expected.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        trailingButton: widget.onCloseTask == null
+            ? null
+            : SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _closing ? null : () => _handleClose(remaining),
+                  icon: _closing
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          Icons.check_circle_outline_rounded,
+                          size: 18,
+                          color: AppTheme.textPrimary,
+                        ),
+                  label: Text(
+                    "Close task — delivery won't arrive",
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.textPrimary,
+                    ),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: AppTheme.backgroundSecondary,
+                    side: BorderSide(color: AppTheme.border),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                ),
+              ),
+      );
+    }
+
+    final doneCount = widget.actions
+        .where((action) => _indentPoStepDone(widget.task, action))
+        .length;
     final started = doneCount > 0;
 
     return IndentSiteProofSummaryCard.fromTask(
-      task: task,
+      task: widget.task,
       buttonLabel: started ? 'Continue site proof' : 'Start site proof',
-      onPressed: () {
-        onOpen();
-      },
+      onPressed: _handleOpen,
     );
   }
 }
@@ -13827,22 +14169,15 @@ _WorkflowUploadSourceConfig _resolveWorkflowUploadSources(
     );
   }
 
-  final requireNearSite = _truthyValue(action['require_near_site']);
-  final liveImageOnly = action['live_image_only'] == true;
-  final hideGallery = liveImageOnly ||
-      (requireNearSite && !MobileLiveTestWorkflow.isTask(task));
-
   final uploadSources = _stringList(action['upload_sources'])
       .map((source) => source.toLowerCase())
       .toList();
 
   if (uploadSources.isNotEmpty) {
     return _WorkflowUploadSourceConfig(
-      allowGallery: !hideGallery &&
-          uploadSources.contains('gallery') &&
-          action['allow_gallery_upload'] == true &&
-          imageFormats.isNotEmpty,
-      allowCamera: uploadSources.contains('camera') &&
+      allowGallery: false,
+      allowCamera: (uploadSources.contains('camera') ||
+              uploadSources.contains('gallery')) &&
           action['allow_live_image'] != false &&
           imageFormats.isNotEmpty,
       allowDocument: uploadSources.contains('document') &&
@@ -13876,10 +14211,9 @@ _WorkflowUploadSourceConfig _resolveWorkflowUploadSources(
       action.containsKey('allow_document_upload') ||
       action.containsKey('allow_video_upload')) {
     return _WorkflowUploadSourceConfig(
-      allowGallery: !hideGallery &&
-          action['allow_gallery_upload'] == true &&
-          imageFormats.isNotEmpty,
-      allowCamera: action['allow_live_image'] == true &&
+      allowGallery: false,
+      allowCamera: (action['allow_live_image'] == true ||
+              action['allow_gallery_upload'] == true) &&
           imageFormats.isNotEmpty,
       allowDocument: action['allow_document_upload'] != false &&
           documentFormats.isNotEmpty,
@@ -13923,8 +14257,8 @@ _WorkflowUploadSourceConfig _resolveWorkflowUploadSources(
   }
 
   return _WorkflowUploadSourceConfig(
-    allowGallery: !hideGallery && hasImageFormats,
-    allowCamera: false,
+    allowGallery: false,
+    allowCamera: hasImageFormats,
     allowDocument: profile.hasNonImageFormats,
     allowVideo: profile.hasVideos,
     imageFormats: imageFormats,
@@ -13983,10 +14317,9 @@ _WorkflowUploadSourceConfig _resolveUserChecklistUploadSources(
         .where((format) => _workflowVideoFormats.contains(format))
         .toList();
 
-    // Drive sources strictly from allowed_formats for checklist.
-    // Image formats → gallery + camera (acceptance).
+    // Drive sources strictly from allowed_formats for checklist (camera-only for images).
     return _WorkflowUploadSourceConfig(
-      allowGallery: profile.hasImages,
+      allowGallery: false,
       allowCamera: profile.hasImages,
       allowDocument: profile.hasDocuments,
       allowVideo: profile.hasVideos,
@@ -14002,7 +14335,7 @@ _WorkflowUploadSourceConfig _resolveUserChecklistUploadSources(
   final allowDocument = action['allow_document_per_item'] == true;
 
   return _WorkflowUploadSourceConfig(
-    allowGallery: allowImage,
+    allowGallery: false,
     allowCamera: allowImage,
     allowDocument: allowDocument,
     allowVideo: allowVideo,
@@ -17918,34 +18251,12 @@ class _PictureChoiceListSheetState extends State<_PictureChoiceListSheet> {
   }
 
   Future<void> _pickImage(_PictureChoiceListRowState row) async {
-    final source = await showModalBottomSheet<ImageSource>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(Icons.photo_library_outlined),
-              title: Text('Gallery'),
-              onTap: () => Navigator.pop(context, ImageSource.gallery),
-            ),
-            ListTile(
-              leading: Icon(Icons.photo_camera_outlined),
-              title: Text('Camera'),
-              onTap: () => Navigator.pop(context, ImageSource.camera),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (source == null || !mounted) return;
-    if (source == ImageSource.camera &&
-        !await ensureCameraPermission(context)) {
+    if (!await ensureCameraPermission(context)) {
       return;
     }
     if (!mounted) return;
 
+    const source = ImageSource.camera;
     final picked = source == ImageSource.camera
         ? await CameraCaptureRecovery.capturePhoto(
             context,
@@ -19967,12 +20278,7 @@ String _uploadProgressEntryFileName(Map<String, dynamic> entry) {
 String _formatUploadProgressDate(String value) {
   final trimmed = value.trim();
   if (trimmed.isEmpty) return 'Uploaded';
-  try {
-    return DateFormat('dd MMM yyyy, hh:mm a').format(DateTime.parse(trimmed));
-  } catch (_) {
-    // Already a human-readable date from the API.
-    return trimmed;
-  }
+  return formatErpCreatedAtIst(trimmed);
 }
 
 List<Map<String, dynamic>> _workflowTextListStandardLines(

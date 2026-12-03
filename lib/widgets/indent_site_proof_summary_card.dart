@@ -11,8 +11,10 @@ class IndentSiteProofSummaryCard extends StatelessWidget {
   final String? itemText;
   final String? vendorName;
   final String buttonLabel;
+  final IconData buttonIcon;
   final VoidCallback? onPressed;
   final String? subtitle;
+  final Widget? banner;
   final Widget? trailingButton;
 
   const IndentSiteProofSummaryCard({
@@ -22,8 +24,10 @@ class IndentSiteProofSummaryCard extends StatelessWidget {
     this.itemText,
     this.vendorName,
     this.buttonLabel = 'Start site proof',
+    this.buttonIcon = Icons.pin_drop_outlined,
     this.onPressed,
     this.subtitle,
+    this.banner,
     this.trailingButton,
   });
 
@@ -32,9 +36,11 @@ class IndentSiteProofSummaryCard extends StatelessWidget {
     Key? key,
     required Map task,
     required String buttonLabel,
+    IconData buttonIcon = Icons.pin_drop_outlined,
     required VoidCallback? onPressed,
     String title = 'Upload site proof for approved PO',
     String? subtitle,
+    Widget? banner,
     Widget? trailingButton,
   }) {
     final meta = _spawnMeta(task);
@@ -59,8 +65,10 @@ class IndentSiteProofSummaryCard extends StatelessWidget {
       itemText: item.isEmpty ? null : item,
       vendorName: vendor.isEmpty ? null : vendor,
       buttonLabel: buttonLabel,
+      buttonIcon: buttonIcon,
       onPressed: onPressed,
       subtitle: subtitle,
+      banner: banner,
       trailingButton: trailingButton,
     );
   }
@@ -160,13 +168,17 @@ class IndentSiteProofSummaryCard extends StatelessWidget {
               ),
             ),
           ],
+          if (banner != null) ...[
+            const SizedBox(height: 12),
+            banner!,
+          ],
           if (onPressed != null) ...[
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: ElevatedButton.icon(
                 onPressed: onPressed,
-                icon: const Icon(Icons.pin_drop_outlined, size: 18),
+                icon: Icon(buttonIcon, size: 18),
                 label: Text(buttonLabel),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.primaryColorConst,

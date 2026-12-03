@@ -5,14 +5,17 @@ import 'app_theme.dart';
 import 'client_portal/client_portal_document_ui.dart';
 import 'indent_proof.dart';
 import 'models/approved_po.dart';
+import 'models/multi_material_site_proof.dart';
 import 'models/workflow_document.dart';
 import 'MyTasksScreen.dart';
 import 'services/approved_po_service.dart';
+import 'services/multi_material_site_proof_service.dart';
 import 'services/session_manager.dart';
 import 'widgets/skeleton_loader.dart';
 import 'widgets/themed_scaffold.dart';
 import 'site_proof_multi/multi_material_site_proof_flow.dart';
 import 'widgets/indent_site_proof_summary_card.dart';
+import 'widgets/site_proof_partial_delivery_dialogs.dart';
 import 'widgets/workflow_document_viewer.dart';
 import 'user_facing_error.dart';
 
@@ -935,6 +938,50 @@ class _ApprovedPoDetailScreenState extends State<ApprovedPoDetailScreen> {
     await _loadDetail();
   }
 
+  Future<void> _closePartialSiteProofFromPo(
+    ApprovedPo item,
+    String remainingLabel,
+  ) async {
+    final confirmed = await showCloseDeliveryTaskDialog(
+      context,
+      remainingSummary: remainingLabel,
+    );
+    if (!confirmed || !mounted) return;
+
+    final task = _siteProofTask;
+    final taskId = task?['id']?.toString().trim() ?? '';
+    final runId = task?['workflow_item_run_id']?.toString().trim() ?? '';
+    final indentId = item.indentId > 0 ? '${item.indentId}' : '';
+
+    try {
+      await MultiMaterialSiteProofService().closeDeliveryTask(
+        itemRunId: runId,
+        taskId: taskId,
+      );
+      await SiteProofPartialDeliveryStore.clear(
+        taskId: taskId,
+        itemRunId: runId,
+        indentId: indentId,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Delivery task closed and marked as completed.'),
+          backgroundColor: Colors.green,
+        ),
+      );
+      await _loadDetail();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(userFacingError(e)),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
   bool _indentIsApproved(ApprovedPo item) {
     final text = '${item.status} ${item.statusLabel}'.toLowerCase();
     if (text.contains('unapprov') || text.contains('reject')) return false;
@@ -1146,6 +1193,8 @@ class _ApprovedPoDetailScreenState extends State<ApprovedPoDetailScreen> {
                   _siteProofTask != null,
               onUpload: () => _openSiteProofUpload(item),
               onReview: () => _openSiteProofReview(item),
+              onCloseTask: (remainingLabel) =>
+                  _closePartialSiteProofFromPo(item, remainingLabel),
             ),
           ],
         ],
@@ -1467,7 +1516,7 @@ class _ApprovedPoMaterialsCard extends StatelessWidget {
   }
 }
 
-class _ApprovedPoSiteProofCard extends StatelessWidget {
+class _ApprovedPoSiteProofCard extends StatefulWidget {
   final ApprovedPo item;
   final Map<String, dynamic>? siteProofTask;
   final bool loadingTask;
@@ -1475,6 +1524,7 @@ class _ApprovedPoSiteProofCard extends StatelessWidget {
   final bool showReviewOption;
   final VoidCallback onUpload;
   final VoidCallback onReview;
+  final Future<void> Function(String remainingLabel)? onCloseTask;
 
   const _ApprovedPoSiteProofCard({
     required this.item,
@@ -1484,24 +1534,234 @@ class _ApprovedPoSiteProofCard extends StatelessWidget {
     required this.showReviewOption,
     required this.onUpload,
     required this.onReview,
+    this.onCloseTask,
   });
 
   @override
+  State<_ApprovedPoSiteProofCard> createState() =>
+      _ApprovedPoSiteProofCardState();
+}
+
+class _ApprovedPoSiteProofCardState extends State<_ApprovedPoSiteProofCard> {
+  String? _cachedRemaining;
+  List<MultiMaterialLine> _sessionMaterials = const [];
+  bool _closing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPartialDetails();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ApprovedPoSiteProofCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.indentId != widget.item.indentId ||
+        oldWidget.item.isPartial != widget.item.isPartial ||
+        oldWidget.item.receiptStatus != widget.item.receiptStatus ||
+        oldWidget.siteProofTask != widget.siteProofTask) {
+      _loadPartialDetails();
+    }
+  }
+
+  String _fmtNum(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+  bool _hasInlineRemainingInfo() {
+    for (final m in widget.item.materials) {
+      if (m.remainingQuantity.trim().isNotEmpty ||
+          m.previouslyReceivedQuantity.trim().isNotEmpty) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _loadPartialDetails() async {
+    final task = widget.siteProofTask;
+    final taskId = task?['id']?.toString().trim();
+    final runId = task?['workflow_item_run_id']?.toString().trim();
+    final indentId =
+        widget.item.indentId > 0 ? '${widget.item.indentId}' : null;
+    final cached = await SiteProofPartialDeliveryStore.loadRemaining(
+      taskId: taskId,
+      itemRunId: runId,
+      indentId: indentId,
+    );
+    if (mounted && _cachedRemaining != cached) {
+      setState(() => _cachedRemaining = cached);
+    }
+
+    final isPartialPo = widget.item.isPartial ||
+        widget.item.receiptStatus == 'partial' ||
+        (cached ?? '').trim().isNotEmpty;
+    if (!isPartialPo || _hasInlineRemainingInfo() || indentId == null) {
+      return;
+    }
+
+    try {
+      final session = await MultiMaterialSiteProofService().fetchSession(
+        indentId: indentId,
+        itemRunId: (runId ?? '').isEmpty ? null : runId,
+        vendorId: widget.item.vendorId.trim().isEmpty
+            ? null
+            : widget.item.vendorId.trim(),
+      );
+      if (!mounted) return;
+      if (session.materials.isNotEmpty) {
+        setState(() => _sessionMaterials = session.materials);
+      }
+    } catch (_) {}
+  }
+
+  String _resolveRemainingLabel() {
+    final parts = <String>[];
+
+    // 1) Prefer server session materials if fetched.
+    if (_sessionMaterials.isNotEmpty) {
+      for (final m in _sessionMaterials) {
+        final ordered = double.tryParse(m.orderedQuantity.trim());
+        final prev = double.tryParse(m.previouslyReceivedQuantity.trim()) ?? 0;
+        var rem = double.tryParse(m.remainingQuantity.trim());
+        if (rem == null && ordered != null) {
+          rem = (ordered - prev).clamp(0.0, double.infinity);
+        }
+        if (rem == null || rem <= 0.0001) continue;
+        final unit = m.unit.trim();
+        final qtyStr = _fmtNum(rem);
+        if (_sessionMaterials.length > 1 && m.material.trim().isNotEmpty) {
+          parts.add('${m.material.trim()}: $qtyStr $unit'.trim());
+        } else {
+          parts.add('$qtyStr $unit'.trim());
+        }
+      }
+      if (parts.isNotEmpty) return parts.join(', ');
+    }
+
+    // 2) Inline materials from ApprovedPo detail.
+    final item = widget.item;
+    for (final m in item.materials) {
+      final ordered = double.tryParse(m.quantity.trim());
+      final prev = double.tryParse(m.previouslyReceivedQuantity.trim());
+      var rem = double.tryParse(m.remainingQuantity.trim());
+      if (rem == null && ordered != null && prev != null) {
+        rem = (ordered - prev).clamp(0.0, double.infinity);
+      }
+      if (rem == null || rem <= 0.0001) continue;
+      final unit = m.unit.trim();
+      final qtyStr = _fmtNum(rem);
+      if (item.materials.length > 1 && m.material.trim().isNotEmpty) {
+        parts.add('${m.material.trim()}: $qtyStr $unit'.trim());
+      } else {
+        parts.add('$qtyStr $unit'.trim());
+      }
+    }
+    if (parts.isNotEmpty) return parts.join(', ');
+
+    final fromTask = widget.siteProofTask != null
+        ? SiteProofPartialDeliveryStore.extractFromTask(widget.siteProofTask!)
+        : null;
+    if (fromTask != null && fromTask.isNotEmpty) return fromTask;
+
+    return (_cachedRemaining ?? '').trim();
+  }
+
+  /// Builds an informative item line showing received/ordered & remaining
+  /// when partially delivered (e.g. "Cement · 3 / 5 Bags received (2 Bags remaining)").
+  String _resolveItemText(String remainingLabel, bool isPartialPo) {
+    final fallback = widget.item.displayMaterialLine().trim();
+    if (!isPartialPo) return fallback;
+
+    final formatted = <String>[];
+    if (_sessionMaterials.isNotEmpty) {
+      for (final m in _sessionMaterials) {
+        final name = m.material.trim();
+        final ordered = double.tryParse(m.orderedQuantity.trim());
+        final prev = double.tryParse(m.previouslyReceivedQuantity.trim());
+        var rem = double.tryParse(m.remainingQuantity.trim());
+        if (rem == null && ordered != null && prev != null) {
+          rem = (ordered - prev).clamp(0.0, double.infinity);
+        }
+        final unit = m.unit.trim();
+        if (ordered != null && prev != null && prev > 0) {
+          final remPart = rem != null && rem > 0.0001
+              ? ' (${_fmtNum(rem)} $unit remaining)'.replaceAll('  ', ' ')
+              : '';
+          formatted.add(
+            '$name · ${_fmtNum(prev)} / ${_fmtNum(ordered)} $unit received$remPart'
+                .trim(),
+          );
+        } else if (name.isNotEmpty) {
+          formatted.add('$name ${m.orderedQuantity.trim()} $unit'.trim());
+        }
+      }
+      if (formatted.isNotEmpty) return formatted.join('\n');
+    }
+
+    for (final m in widget.item.materials) {
+      final name = m.material.trim();
+      final ordered = double.tryParse(m.quantity.trim());
+      final prev = double.tryParse(m.previouslyReceivedQuantity.trim());
+      var rem = double.tryParse(m.remainingQuantity.trim());
+      if (rem == null && ordered != null && prev != null) {
+        rem = (ordered - prev).clamp(0.0, double.infinity);
+      }
+      final unit = m.unit.trim();
+      if (ordered != null && prev != null && prev > 0) {
+        final remPart = rem != null && rem > 0.0001
+            ? ' (${_fmtNum(rem)} $unit remaining)'.replaceAll('  ', ' ')
+            : '';
+        formatted.add(
+          '$name · ${_fmtNum(prev)} / ${_fmtNum(ordered)} $unit received$remPart'
+              .trim(),
+        );
+      }
+    }
+    if (formatted.isNotEmpty) return formatted.join('\n');
+
+    if (remainingLabel.isNotEmpty && fallback.isNotEmpty) {
+      return '$fallback ($remainingLabel remaining)';
+    }
+    return fallback;
+  }
+
+  Future<void> _handleClose(String remaining) async {
+    if (_closing || widget.onCloseTask == null) return;
+    setState(() => _closing = true);
+    try {
+      await widget.onCloseTask!(
+        remaining.isEmpty ? 'remaining quantity' : remaining,
+      );
+    } finally {
+      if (mounted) setState(() => _closing = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final doneCount = siteProofTask != null
-        ? indentPoSiteProofDoneCount(siteProofTask!)
+    final item = widget.item;
+    final doneCount = widget.siteProofTask != null
+        ? indentPoSiteProofDoneCount(widget.siteProofTask!)
         : 0;
     final started = doneCount > 0;
 
-    final itemText = item.displayMaterialLine().trim();
+    final isPartialPo = item.isPartial ||
+        item.receiptStatus == 'partial' ||
+        (_cachedRemaining ?? '').trim().isNotEmpty;
+    final remainingLabel = _resolveRemainingLabel();
+    final showPartialControls =
+        widget.showUpload && !widget.loadingTask && isPartialPo;
+
+    final itemText = _resolveItemText(remainingLabel, isPartialPo);
     final vendor = item.vendorName.trim();
 
     String? subtitle;
-    if (loadingTask) {
+    if (widget.loadingTask) {
       subtitle = 'Checking site-proof task…';
-    } else if (!showUpload) {
+    } else if (!widget.showUpload) {
       subtitle = 'Site proof has been submitted for this indent.';
-    } else if (item.usesMultiMaterialSiteProof &&
+    } else if (!showPartialControls &&
+        item.usesMultiMaterialSiteProof &&
         (item.isPartial ||
             item.receiptStatus == 'partial' ||
             item.hasOutstandingSiteProofMaterials)) {
@@ -1514,26 +1774,142 @@ class _ApprovedPoSiteProofCard extends StatelessWidget {
       }
     }
 
-    final buttonLabel = !showUpload
+    final buttonLabel = !widget.showUpload
         ? ''
-        : (item.usesMultiMaterialSiteProof && started
-            ? 'Add remaining delivery'
-            : (started ? 'Continue site proof' : 'Start site proof'));
+        : (showPartialControls
+            ? 'Upload remaining delivery proof'
+            : (item.usesMultiMaterialSiteProof && started
+                ? 'Add remaining delivery'
+                : (started ? 'Continue site proof' : 'Start site proof')));
 
-    Widget? reviewBtn;
-    if (showReviewOption) {
-      reviewBtn = SizedBox(
-        width: double.infinity,
-        child: OutlinedButton.icon(
-          onPressed: onReview,
-          icon: const Icon(Icons.verified_outlined, size: 18),
-          label: const Text('Review site proof'),
-          style: OutlinedButton.styleFrom(
-            foregroundColor: AppTheme.darkTextPrimary,
-            minimumSize: const Size.fromHeight(44),
-            side: BorderSide(color: AppTheme.border),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
+    Widget? partialBanner;
+    if (showPartialControls) {
+      const accent = AppTheme.accentBlue;
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      final tintBg = accent.withValues(alpha: isDark ? 0.16 : 0.08);
+      final iconBg = accent.withValues(alpha: isDark ? 0.24 : 0.14);
+      final highlightColor = isDark ? const Color(0xFFC4B5FD) : accent;
+
+      partialBanner = Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        decoration: BoxDecoration(
+          color: tintBg,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: iconBg,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                Icons.inventory_2_outlined,
+                size: 19,
+                color: highlightColor,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  RichText(
+                    text: TextSpan(
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textPrimary,
+                      ),
+                      children: [
+                        const TextSpan(text: 'Remaining quantity: '),
+                        TextSpan(
+                          text: remainingLabel.isNotEmpty
+                              ? remainingLabel
+                              : 'Pending',
+                          style: TextStyle(
+                            color: highlightColor,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Delivery is expected.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final trailingWidgets = <Widget>[];
+    if (showPartialControls && widget.onCloseTask != null) {
+      trailingWidgets.add(
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: _closing ? null : () => _handleClose(remainingLabel),
+            icon: _closing
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(
+                    Icons.check_circle_outline_rounded,
+                    size: 18,
+                    color: AppTheme.textPrimary,
+                  ),
+            label: Text(
+              "Close task — delivery won't arrive",
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: AppTheme.textPrimary,
+              ),
+            ),
+            style: OutlinedButton.styleFrom(
+              backgroundColor: AppTheme.backgroundSecondary,
+              side: BorderSide(color: AppTheme.border),
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (widget.showReviewOption) {
+      if (trailingWidgets.isNotEmpty) {
+        trailingWidgets.add(const SizedBox(height: 8));
+      }
+      trailingWidgets.add(
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: widget.onReview,
+            icon: const Icon(Icons.verified_outlined, size: 18),
+            label: const Text('Review site proof'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: AppTheme.darkTextPrimary,
+              minimumSize: const Size.fromHeight(44),
+              side: BorderSide(color: AppTheme.border),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
             ),
           ),
         ),
@@ -1541,16 +1917,27 @@ class _ApprovedPoSiteProofCard extends StatelessWidget {
     }
 
     return IndentSiteProofSummaryCard(
-      title: showUpload
+      title: widget.showUpload
           ? 'Upload site proof for approved PO'
           : 'Site proof',
       indentId: item.indentId > 0 ? '${item.indentId}' : null,
       itemText: itemText.isEmpty ? null : itemText,
       vendorName: vendor.isEmpty ? null : vendor,
       subtitle: subtitle,
+      banner: partialBanner,
       buttonLabel: buttonLabel.isEmpty ? 'Start site proof' : buttonLabel,
-      onPressed: showUpload ? (loadingTask ? null : onUpload) : null,
-      trailingButton: reviewBtn,
+      buttonIcon: showPartialControls
+          ? Icons.upload_outlined
+          : Icons.pin_drop_outlined,
+      onPressed: widget.showUpload
+          ? (widget.loadingTask || _closing ? null : widget.onUpload)
+          : null,
+      trailingButton: trailingWidgets.isEmpty
+          ? null
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: trailingWidgets,
+            ),
     );
   }
 }

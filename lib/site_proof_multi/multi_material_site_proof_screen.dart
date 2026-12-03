@@ -19,12 +19,12 @@ import '../services/indent_units.dart';
 import '../services/vehicle_types.dart';
 import '../services/multi_material_site_proof_service.dart';
 import '../widgets/location_required_dialog.dart';
+import '../widgets/site_proof_partial_delivery_dialogs.dart';
 import '../widgets/themed_scaffold.dart';
 import '../user_facing_error.dart';
 
 enum _WizardPhase { select, evidence, success }
 
-enum _AddSource { camera, gallery }
 
 class _LocalMedia {
   final File file;
@@ -877,40 +877,347 @@ class _MultiMaterialSiteProofScreenState
     MultiMaterialSubmitResult result,
   ) async {
     final remaining = result.hasRemainingMaterials;
-    // Partial delivery keeps the task open for the next cycle.
-    final markFinished = !remaining;
-    final title = remaining ? 'Delivery submitted' : 'Task completed';
-    final body = result.message.trim().isNotEmpty
-        ? result.message.trim()
-        : (remaining
-            ? 'Site proof for this delivery was submitted successfully. '
-                'This PO is partially completed — you can upload another '
-                'delivery for remaining materials.'
-            : 'Site proof submitted successfully. This task is completed.');
+    // Partial delivery keeps the task open unless the user chooses to close it.
+    var markFinished = !remaining;
+    final taskId = widget.task['id']?.toString().trim() ?? '';
 
     if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(title),
-        content: Text(body),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
     if (markFinished) {
-      final taskId = widget.task['id']?.toString().trim() ?? '';
+      await SiteProofPartialDeliveryStore.clear(
+        taskId: taskId,
+        itemRunId: _itemRunId,
+        indentId: widget.indentId,
+      );
+      await _showFullQuantitySheet();
+    } else {
+      final breakdowns = _buildPartialBreakdowns();
+      final remainingSummary = _buildRemainingSummary(breakdowns);
+      final action = await showSiteProofPartialDeliverySheet(
+        context,
+        breakdowns: breakdowns,
+        remainingSummary: remainingSummary,
+      );
+      if (action == SiteProofPartialAction.closeTask) {
+        try {
+          await _service.closeDeliveryTask(
+            itemRunId: _itemRunId,
+            taskId: taskId,
+          );
+        } catch (e) {
+          if (mounted) {
+            _snack(userFacingError(e), error: true);
+          }
+          return;
+        }
+        await SiteProofPartialDeliveryStore.clear(
+          taskId: taskId,
+          itemRunId: _itemRunId,
+          indentId: widget.indentId,
+        );
+        markFinished = true;
+      } else {
+        await SiteProofPartialDeliveryStore.saveRemaining(
+          taskId: taskId,
+          itemRunId: _itemRunId,
+          indentId: widget.indentId,
+          remainingLabel: remainingSummary,
+        );
+      }
+    }
+    if (markFinished) {
       if (taskId.isNotEmpty) {
         await widget.onTaskFinished?.call(taskId);
       }
     }
     if (!mounted) return;
     Navigator.of(context).pop(true);
+  }
+
+  List<SiteProofQuantityBreakdown> _buildPartialBreakdowns() {
+    final sessionMaterials = _session?.materials ?? const <MultiMaterialLine>[];
+    final lines = sessionMaterials.isNotEmpty
+        ? sessionMaterials
+        : _selectedMaterials;
+    final out = <SiteProofQuantityBreakdown>[];
+
+    for (final line in lines) {
+      final draft = _drafts[line.materialKey];
+      final ordered = double.tryParse(line.orderedQuantity.trim());
+      final prev =
+          double.tryParse(line.previouslyReceivedQuantity.trim()) ?? 0;
+      final today = draft == null
+          ? 0.0
+          : (double.tryParse(draft.quantityReceivedToday.trim()) ?? 0.0);
+      final unit = line.unit.trim();
+
+      final orderedText =
+          ordered != null ? _fmtQty(ordered) : line.orderedQuantity.trim();
+      final totalReceived = ordered != null
+          ? (prev + today > ordered ? ordered : prev + today)
+          : (prev + today);
+      final receivedText = _fmtQty(totalReceived);
+
+      double? rem;
+      if (ordered != null) {
+        rem = (ordered - totalReceived).clamp(0.0, double.infinity);
+      } else {
+        final parsedRem = double.tryParse(line.remainingQuantity.trim());
+        if (parsedRem != null) {
+          rem = (parsedRem - today).clamp(0.0, double.infinity);
+        }
+      }
+      final remText = rem != null ? _fmtQty(rem) : line.remainingQuantity.trim();
+
+      // If multiple materials exist, include ones that were updated or still have remaining qty.
+      if (lines.length > 1 && today <= 0 && (rem == null || rem <= 0)) {
+        continue;
+      }
+
+      out.add(SiteProofQuantityBreakdown(
+        materialName: line.material,
+        orderedLabel: '$orderedText $unit'.trim(),
+        receivedLabel: '$receivedText $unit'.trim(),
+        remainingLabel: '$remText $unit'.trim(),
+      ));
+    }
+
+    if (out.isEmpty && _selectedMaterials.isNotEmpty) {
+      final line = _selectedMaterials.first;
+      final draft = _draftFor(line.materialKey);
+      final unit = line.unit.trim();
+      out.add(SiteProofQuantityBreakdown(
+        materialName: line.material,
+        orderedLabel: '${line.orderedQuantity.trim()} $unit'.trim(),
+        receivedLabel: '${draft.quantityReceivedToday.trim()} $unit'.trim(),
+        remainingLabel: '${line.remainingQuantity.trim()} $unit'.trim(),
+      ));
+    }
+    return out;
+  }
+
+  String _buildRemainingSummary(List<SiteProofQuantityBreakdown> breakdowns) {
+    if (breakdowns.isEmpty) return 'remaining quantity';
+    if (breakdowns.length == 1) return breakdowns.first.remainingLabel;
+    final parts = breakdowns
+        .where((b) => b.remainingLabel.isNotEmpty && !b.remainingLabel.startsWith('0 '))
+        .map((b) => '${b.materialName}: ${b.remainingLabel}')
+        .toList();
+    if (parts.isEmpty) return breakdowns.first.remainingLabel;
+    return parts.join(', ');
+  }
+
+  String _fmtQty(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+  Future<void> _showFullQuantitySheet() async {
+    const accent = AppTheme.accentBlue;
+    final rows = <Widget>[];
+    for (final line in _selectedMaterials) {
+      final draft = _draftFor(line.materialKey);
+      final ordered = double.tryParse(line.orderedQuantity.trim());
+      final prev =
+          double.tryParse(line.previouslyReceivedQuantity.trim()) ?? 0;
+      final today = double.tryParse(draft.quantityReceivedToday.trim()) ?? 0;
+      final orderedText =
+          ordered != null ? _fmtQty(ordered) : line.orderedQuantity.trim();
+      final receivedText = ordered != null
+          ? _fmtQty(prev + today > ordered ? ordered : prev + today)
+          : draft.quantityReceivedToday.trim();
+      final unit = line.unit.trim();
+      if (rows.isNotEmpty) rows.add(const Divider(height: 20));
+      if (_selectedMaterials.length > 1) {
+        rows.add(Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+            line.material,
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+        ));
+      }
+      rows.add(_sheetRow(
+        Icons.layers_outlined,
+        'Ordered quantity',
+        '$orderedText $unit'.trim(),
+      ));
+      rows.add(const SizedBox(height: 12));
+      rows.add(_sheetRow(
+        Icons.local_shipping_outlined,
+        'Received quantity',
+        '$receivedText $unit'.trim(),
+      ));
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        final cs = Theme.of(sheetContext).colorScheme;
+        return Container(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(sheetContext).size.height * 0.9,
+          ),
+          decoration: BoxDecoration(
+            color: Theme.of(sheetContext).scaffoldBackgroundColor,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          ),
+          padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+          child: SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: AppTheme.mutedGrey.withValues(alpha: 0.5),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Container(
+                    width: 96,
+                    height: 96,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.15),
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 64,
+                      height: 64,
+                      decoration: const BoxDecoration(
+                        color: accent,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.check_rounded,
+                        size: 40,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    'Site Proof Submitted',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'The full quantity has been received and recorded successfully.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: AppTheme.mutedGrey,
+                      fontWeight: FontWeight.w600,
+                      height: 1.35,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: cs.surface,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: AppTheme.mutedGrey.withValues(alpha: 0.3),
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        ...rows,
+                        const Divider(height: 24),
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.check_circle_outline,
+                              color: accent,
+                              size: 22,
+                            ),
+                            const SizedBox(width: 12),
+                            const Expanded(
+                              child: Text(
+                                'Status',
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: accent,
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: const Text(
+                                'Completed',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 54,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.navy,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      child: const Text(
+                        'Done',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 16,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _sheetRow(IconData icon, String label, String value) {
+    return Row(
+      children: [
+        Icon(icon, color: AppTheme.mutedGrey, size: 22),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Text(
+            label,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+        ),
+        Text(value, style: const TextStyle(fontWeight: FontWeight.w800)),
+      ],
+    );
   }
 
   Future<void> _uploadDeliveryMediaNow(List<_LocalMedia> mediaItems) async {
@@ -1262,141 +1569,20 @@ class _MultiMaterialSiteProofScreenState
     return _stampCopy(picked, isVideo: true);
   }
 
-  Future<_AddSource?> _chooseAddSource({required bool video}) {
-    return showModalBottomSheet<_AddSource>(
-      context: context,
-      backgroundColor: AppTheme.darkBackgroundSecondary,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                  child: Text(
-                    video ? 'Add video' : 'Add photos',
-                    style: TextStyle(
-                      color: AppTheme.darkTextPrimary,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 16,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Text(
-                    video
-                        ? 'Record a new video, or choose one from your gallery.'
-                        : 'Take a photo, or select one or more from your gallery.',
-                    style: const TextStyle(
-                      color: AppTheme.mutedGrey,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13,
-                      height: 1.35,
-                    ),
-                  ),
-                ),
-                ListTile(
-                  leading: Icon(
-                    video
-                        ? Icons.videocam_outlined
-                        : Icons.photo_camera_outlined,
-                    color: AppTheme.darkTextPrimary,
-                  ),
-                  title: Text(video ? 'Record video' : 'Take photo'),
-                  onTap: () =>
-                      Navigator.pop(sheetContext, _AddSource.camera),
-                ),
-                ListTile(
-                  leading: Icon(
-                    video
-                        ? Icons.video_library_outlined
-                        : Icons.photo_library_outlined,
-                    color: AppTheme.darkTextPrimary,
-                  ),
-                  title: const Text('Choose from gallery'),
-                  subtitle: video
-                      ? null
-                      : const Text('You can select more than one'),
-                  onTap: () =>
-                      Navigator.pop(sheetContext, _AddSource.gallery),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
   Future<List<_LocalMedia>> _pickPhotos({
     required String slot,
     int? limit,
   }) async {
-    final source = await _chooseAddSource(video: false);
-    if (source == null || !mounted) return const [];
-    if (source == _AddSource.camera) {
-      final one = await _capturePhoto(slot: slot);
-      return one == null ? const [] : [one];
-    }
-
-    try {
-      final picked = await ImagePicker().pickMultiImage(
-        imageQuality: 85,
-        limit: limit,
-        requestFullMetadata: false,
-      );
-      if (picked.isEmpty) return const [];
-      final out = <_LocalMedia>[];
-      for (final file in picked) {
-        if (limit != null && out.length >= limit) break;
-        final media = await _stampCopy(file, isVideo: false);
-        if (media != null) out.add(media);
-      }
-      return out;
-    } catch (e) {
-      _snack(
-        'Could not open photos from the gallery: ${userFacingError(e)}',
-        error: true,
-      );
-      return const [];
-    }
+    final one = await _capturePhoto(slot: slot);
+    return one == null ? const [] : [one];
   }
 
   Future<List<_LocalMedia>> _pickVideos({
     required String slot,
     int? limit,
   }) async {
-    final source = await _chooseAddSource(video: true);
-    if (source == null || !mounted) return const [];
-    if (source == _AddSource.camera) {
-      final one = await _recordVideo(slot: slot);
-      return one == null ? const [] : [one];
-    }
-
-    try {
-      final room = limit ?? 1;
-      final files = await ImagePicker().pickMultiVideo(limit: room);
-      final out = <_LocalMedia>[];
-      for (final file in files) {
-        if (out.length >= room) break;
-        final media = await _stampCopy(file, isVideo: true);
-        if (media != null) out.add(media);
-      }
-      return out;
-    } catch (e) {
-      _snack(
-        'Could not open videos from the gallery: ${userFacingError(e)}',
-        error: true,
-      );
-      return const [];
-    }
+    final one = await _recordVideo(slot: slot);
+    return one == null ? const [] : [one];
   }
 
   Future<void> _appendMedia({
@@ -1820,7 +2006,7 @@ class _MultiMaterialSiteProofScreenState
               ),
               const SizedBox(height: 4),
               const Text(
-                'Delivery proof needs at least 1 photo and 1 video, measurement, and vehicle details with photo and video. Photos and videos can come from the camera or the gallery. Per-material photos are not required.',
+                'Delivery proof needs at least 1 photo and 1 video, measurement, and vehicle details with photo and video. Capture photos and videos using the camera. Per-material photos are not required.',
                 style: TextStyle(
                   color: AppTheme.mutedGrey,
                   fontWeight: FontWeight.w600,
@@ -1850,7 +2036,7 @@ class _MultiMaterialSiteProofScreenState
               ),
               const SizedBox(height: 4),
               const Text(
-                'Minimum 1 photo and 1 video. Photos can be taken or selected from the gallery. Videos can be recorded or chosen from the gallery.',
+                'Minimum 1 photo and 1 video captured with the camera.',
                 style: TextStyle(
                   color: AppTheme.mutedGrey,
                   fontWeight: FontWeight.w600,

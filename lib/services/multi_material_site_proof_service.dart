@@ -168,6 +168,96 @@ class MultiMaterialSiteProofService {
     return MultiMaterialSubmitResult.fromJson(body);
   }
 
+  /// Closes a partially-delivered site proof task when the remaining quantity
+  /// will not be delivered.
+  ///
+  /// Tries:
+  /// 1. `POST site_proof/multi_material/<itemRunId>/close`
+  /// 2. `POST workflow/item-runs/<itemRunId>/complete`
+  /// 3. `POST update_task_status` (when [taskId] is provided)
+  Future<bool> closeDeliveryTask({
+    required String itemRunId,
+    String? taskId,
+    String? actionId,
+    String reason = 'not_received',
+  }) async {
+    final trimmedRun = itemRunId.trim();
+    final trimmedTask = (taskId ?? '').trim();
+    final trimmedAction = (actionId ?? '').trim();
+    String? lastError;
+
+    if (trimmedRun.isNotEmpty) {
+      // 1) Dedicated site-proof close endpoint (marks remaining as not received
+      //    and completes the task on the backend).
+      try {
+        await _postJson(
+          pathSuffix: 'site_proof/multi_material/$trimmedRun/close',
+          body: {
+            'reason': reason,
+            'close_remaining': true,
+          },
+        );
+        return true;
+      } on MultiMaterialSiteProofException catch (e) {
+        lastError = e.message;
+        if (e.statusCode != 404 && e.statusCode != 405 && e.statusCode != 501) {
+          // Keep trying fallback endpoints only if not a hard auth error.
+          if (e.statusCode == 401 || e.statusCode == 403) rethrow;
+        }
+      }
+
+      // 2) Workflow item-run complete endpoint.
+      try {
+        await _postJson(
+          pathSuffix: 'workflow/item-runs/$trimmedRun/complete',
+          body: {
+            if (trimmedAction.isNotEmpty) 'action_id': trimmedAction,
+            'reason': reason,
+            'close_remaining': true,
+            'force_complete': true,
+          },
+        );
+        return true;
+      } on MultiMaterialSiteProofException catch (e) {
+        lastError = e.message;
+        if (e.statusCode == 401 || e.statusCode == 403) rethrow;
+      }
+    }
+
+    // 3) ERP task status fallback (`POST /API/update_task_status`).
+    if (trimmedTask.isNotEmpty) {
+      final auth = await _authParams();
+      final uri = Uri.parse('$baseUrl/API/update_task_status');
+      try {
+        final res = await ApiHttp.post(
+          uri,
+          body: {
+            'task_id': trimmedTask,
+            'status': 'completed',
+            'api_token': auth.token,
+          },
+        ).timeout(const Duration(seconds: 25));
+        final decoded = _tryDecodeMap(res.body);
+        if (res.statusCode >= 200 &&
+            res.statusCode < 300 &&
+            decoded != null &&
+            _truthy(decoded['success']) == true) {
+          return true;
+        }
+        lastError = _messageFromBody(decoded) ??
+            'Could not close task (${res.statusCode})';
+      } on SessionInvalidatedException {
+        rethrow;
+      } catch (e) {
+        lastError = userFacingError(e);
+      }
+    }
+
+    throw MultiMaterialSiteProofException(
+      lastError ?? 'Could not close this delivery task on the server.',
+    );
+  }
+
   Future<Map<String, dynamic>> _getJson({
     required String pathSuffix,
     required Map<String, String> query,
