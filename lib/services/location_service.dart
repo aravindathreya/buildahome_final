@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:permission_handler/permission_handler.dart' as ph;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -301,15 +302,22 @@ class LocationService {
         if (opened) return true;
       } catch (_) {}
     }
-    return Geolocator.openAppSettings();
+    try {
+      if (await Geolocator.openAppSettings()) return true;
+    } catch (_) {}
+    try {
+      return await ph.openAppSettings();
+    } catch (_) {
+      return false;
+    }
   }
 
-  static Future<void> openAppSettings() => Geolocator.openAppSettings();
+  static Future<bool> openAppSettings() => openBackgroundLocationSettings();
 
   /// iOS hides Location in this app's Settings until the app has asked the
-  /// system at least once. Ask first so the row exists, then open Settings.
+  /// system at least once. Ask first on iOS so the row exists, then open Settings.
   static Future<void> requestWhenInUseThenOpenSettings() async {
-    if (!await hasWhenInUseAccess()) {
+    if (Platform.isIOS && !await hasWhenInUseAccess()) {
       try {
         await Geolocator.requestPermission();
       } catch (_) {}

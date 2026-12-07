@@ -18,6 +18,20 @@ import 'widgets/skeleton_loader.dart';
 /// Matches the strings stored on the user (`Project Coordinator`,
 /// `Assistant project coordinator`) and the aliases used in the app
 /// (`PC`, `APC`, `APCC`, `Project Co-ordinator`).
+/// Office `updated_at` is a wall clock with no zone, e.g. `2026-12-05T06:51:45`.
+/// Show that clock as stored. Adding 5 hours makes the upload time look later.
+String? dprUploadTimeLabel(dynamic raw) {
+  final text = raw?.toString().trim() ?? '';
+  final match = RegExp(r'[T\s](\d{1,2}):(\d{2})').firstMatch(text);
+  if (match == null) return null;
+  final hour = int.tryParse(match.group(1)!);
+  final minute = int.tryParse(match.group(2)!);
+  if (hour == null || minute == null || hour > 23 || minute > 59) return null;
+  final h12 = hour % 12 == 0 ? 12 : hour % 12;
+  final min = minute.toString().padLeft(2, '0');
+  return '$h12:$min ${hour >= 12 ? 'PM' : 'AM'}';
+}
+
 bool canAddDailyUpdateForRole(String? role) {
   final mapped = RBACService().normalizeRole(role) ?? role ?? '';
   final n = mapped
@@ -137,6 +151,7 @@ class DprState extends State<DprScreen> {
         'id': updateId,
         'title': title,
         'tradesmen': item['tradesmenMap'],
+        'time': dprUploadTimeLabel(item['updated_at']),
       });
     }
 
@@ -154,6 +169,7 @@ class DprState extends State<DprScreen> {
           groups.add({
             'title': title,
             'date': date,
+            'time': row['time'],
             'ids': <dynamic>[row['id']],
             'images': <String>[],
             'tradesmen': _formatTradesmen(row['tradesmen']),
@@ -471,6 +487,19 @@ class DprState extends State<DprScreen> {
     );
   }
 
+  /// Date heading, with the stored upload clock when every card in the
+  /// group shares one time (e.g. "Saturday December 05 2026, 6:51 AM").
+  String _dateWithTime(String date, List<Map<String, dynamic>> updates) {
+    final label = date.trim().isEmpty ? 'Undated' : date.trim();
+    final times = <String>{};
+    for (final update in updates) {
+      final time = update['time']?.toString().trim() ?? '';
+      if (time.isNotEmpty) times.add(time);
+    }
+    if (times.length == 1) return '$label, ${times.first}';
+    return label;
+  }
+
   Widget _buildDateGroup({
     required String date,
     required List<Map<String, dynamic>> updates,
@@ -482,7 +511,7 @@ class DprState extends State<DprScreen> {
         Padding(
           padding: EdgeInsets.only(top: isFirst ? 2 : 22, bottom: 12),
           child: Text(
-            date.trim().isEmpty ? 'Undated' : date,
+            _dateWithTime(date, updates),
             style: TextStyle(
               color: AppTheme.darkTextSecondary,
               fontSize: 13,
@@ -498,6 +527,7 @@ class DprState extends State<DprScreen> {
 
   Widget _buildUpdateCard(Map<String, dynamic> update) {
     final title = update['title']?.toString().trim() ?? '';
+    final time = update['time']?.toString().trim() ?? '';
     final ids = (update['ids'] is List)
         ? List<dynamic>.from(update['ids'] as List)
         : <dynamic>[update['id']];
@@ -552,6 +582,17 @@ class DprState extends State<DprScreen> {
                           letterSpacing: -0.15,
                         ),
                       ),
+                      if (time.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          time,
+                          style: const TextStyle(
+                            color: _mutedGrey,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
                       if (tradesmen.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         Row(

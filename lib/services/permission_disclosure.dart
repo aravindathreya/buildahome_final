@@ -91,7 +91,10 @@ Future<bool> _show(
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
+            onPressed: () {
+              print('[PermissionDisclosure] Not now tapped kind=$kind');
+              Navigator.of(dialogContext, rootNavigator: true).pop(false);
+            },
             child: const Text(
               'Not now',
               style: TextStyle(
@@ -102,7 +105,10 @@ Future<bool> _show(
           ),
           ElevatedButton(
             onPressed: () {
-              Navigator.of(dialogContext).pop(true);
+              print(
+                '[PermissionDisclosure] Allow tapped kind=$kind hasOnAccepted=${onAccepted != null}',
+              );
+              Navigator.of(dialogContext, rootNavigator: true).pop(true);
               final openSettings = onAccepted;
               if (openSettings == null) return;
               unawaited(_openSettingsAfterDialogCloses(openSettings));
@@ -122,6 +128,7 @@ Future<bool> _show(
       );
     },
   );
+  print('[PermissionDisclosure] showDialog completed kind=$kind accepted=$accepted');
   return accepted ?? false;
 }
 
@@ -130,7 +137,9 @@ Future<bool> _show(
 Future<void> _openSettingsAfterDialogCloses(
   Future<void> Function() openSettings,
 ) async {
+  print('[PermissionDisclosure] waiting 400ms before calling onAccepted');
   await Future<void>.delayed(const Duration(milliseconds: 400));
+  print('[PermissionDisclosure] calling onAccepted');
   await openSettings();
 }
 

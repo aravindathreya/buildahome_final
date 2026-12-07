@@ -120,13 +120,21 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
     if (_opening) return;
     _opening = true;
     try {
-      await ProjectPickerScreen.selectProject(row.project);
+      final project = Map<String, dynamic>.from(row.project);
+      final summarySop = row.summary?.salesSopId;
+      if (summarySop != null &&
+          summarySop.isNotEmpty &&
+          (project['sales_sop_id'] == null ||
+              project['sales_sop_id'].toString().trim().isEmpty)) {
+        project['sales_sop_id'] = summarySop;
+      }
+      unawaited(ProjectPickerScreen.selectProject(project));
       if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => ChatV1App.openQuick(
-            erpProjectId: row.project['id']?.toString(),
-            project: row.project,
+            erpProjectId: project['id']?.toString(),
+            project: project,
             withSplash: false,
             title: row.name,
           ),
@@ -252,8 +260,8 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
               return Padding(
                 padding: const EdgeInsets.only(right: 14),
                 child: Cv1Badge(
-                  label: '$total unread',
-                  color: AppTheme.accentBlue,
+                  label: '${total > 99 ? '99+' : total} unread',
+                  color: ChatV1Theme.unread,
                 ),
               );
             },
@@ -302,7 +310,7 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
                         ChatV1Utils.timeAgo(row.summary!.activityAt),
                         style: TextStyle(
                           color: unread > 0
-                              ? AppTheme.accentBlue
+                              ? ChatV1Theme.unread
                               : ChatV1Theme.textMuted(context),
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -310,24 +318,7 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
                       ),
                     if (unread > 0) ...[
                       if (hasActivity) const SizedBox(height: 4),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppTheme.accentBlue,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '$unread Unread',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
+                      Cv1UnreadBadge(count: unread),
                     ],
                   ],
                 ),

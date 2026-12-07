@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'app_theme.dart';
 import 'user_picker.dart';
 import 'services/data_provider.dart';
+import 'services/erp_time.dart';
 import 'task_display_title.dart';
 import 'indent_task_material.dart';
 import 'widgets/modern_task_card.dart';
@@ -1508,8 +1509,10 @@ class _ViewTasksPageState extends State<ViewTasksPage> {
 
   String _formatDateTime(String dateTimeStr) {
     try {
-      final dateTime = DateTime.parse(dateTimeStr);
-      return DateFormat('dd MMM yyyy, hh:mm a').format(dateTime);
+      // ERP created_at is UTC with no zone; show it in IST.
+      final ist = erpUtcToIstDateTime(dateTimeStr);
+      if (ist == null) return dateTimeStr;
+      return DateFormat('dd MMM yyyy, hh:mm a').format(ist);
     } catch (e) {
       return dateTimeStr;
     }

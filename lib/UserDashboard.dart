@@ -20,6 +20,7 @@ import 'ProjectFocusScreen.dart';
 import 'ProjectSituationShell.dart';
 import 'checklist_categories.dart';
 import 'services/data_provider.dart';
+import 'services/erp_time.dart';
 import 'services/project_completion_days.dart';
 import 'services/notification_service.dart';
 import 'widgets/notification_permission_banner.dart';
@@ -1134,7 +1135,14 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
 
     // Only process updates if data is loaded (not null)
     if (nextUpdates != null && nextUpdates is List && nextUpdates.isNotEmpty) {
-      nextUpdateDate = nextUpdates[0]['date']?.toString() ?? nextUpdateDate;
+      final first = nextUpdates[0];
+      final dateOnly = first is Map
+          ? (first['date']?.toString() ?? nextUpdateDate)
+          : nextUpdateDate;
+      final timeOnly =
+          first is Map ? dprUploadTimeLabel(first['updated_at']) : null;
+      nextUpdateDate =
+          (timeOnly == null || timeOnly.isEmpty) ? dateOnly : '$dateOnly, $timeOnly';
       for (final update in nextUpdates) {
         final title = update['update_title']?.toString();
         if (title == null || title.isEmpty) continue;
@@ -2474,6 +2482,17 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     );
   }
 
+  /// `updated_at` / `created_at` are UTC with no zone, so show them in IST.
+  /// Other values (due date, completed text) are shown as stored.
+  DateTime _taskMomentIst(Map<String, dynamic> task, String iso) {
+    final utcValue = _firstTaskString(task, const ['updated_at', 'created_at']);
+    if (utcValue != null && utcValue == iso) {
+      final ist = erpUtcToIstDateTime(iso);
+      if (ist != null) return ist;
+    }
+    return DateTime.parse(iso);
+  }
+
   List<String?> _taskDateTimeParts(Map<String, dynamic> task) {
     final display = _firstTaskString(task, [
       'completed_at_display',
@@ -2501,7 +2520,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     if (iso == null) return [null, null];
 
     try {
-      final parsed = DateTime.parse(iso);
+      final parsed = _taskMomentIst(task, iso);
       return [
         DateFormat('dd MMM yyyy').format(parsed),
         DateFormat('hh:mm a').format(parsed),
@@ -2549,7 +2568,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     if (iso == null) return null;
 
     try {
-      return DateFormat('dd-MMM-yyyy hh:mm a').format(DateTime.parse(iso));
+      return DateFormat('dd-MMM-yyyy hh:mm a').format(_taskMomentIst(task, iso));
     } catch (_) {
       return iso;
     }

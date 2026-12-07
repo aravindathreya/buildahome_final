@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.view.WindowManager
 import androidx.annotation.NonNull
 import androidx.core.view.WindowCompat
@@ -48,25 +49,57 @@ class MainActivity: FlutterActivity() {
           result.success(enabled)
         }
         "open" -> {
-          try {
-            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-              putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-              putExtra("app_package", packageName)
-              putExtra("app_uid", applicationInfo.uid)
-              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-            result.success(true)
-          } catch (error: Exception) {
-            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-              data = android.net.Uri.fromParts("package", packageName, null)
-              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(fallback)
-            result.success(true)
+          runOnUiThread {
+            val opened = openAppNotificationOrDetailsSettings()
+            result.success(opened)
+          }
+        }
+        "openAppDetails" -> {
+          runOnUiThread {
+            val opened = openAppDetailsSettings()
+            result.success(opened)
           }
         }
         else -> result.notImplemented()
+      }
+    }
+  }
+
+  private fun openAppNotificationOrDetailsSettings(): Boolean {
+    val notificationIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+      putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+      putExtra("app_package", packageName)
+      putExtra("app_uid", applicationInfo.uid)
+    }
+    if (tryStartSettingsIntent(notificationIntent)) {
+      return true
+    }
+    return openAppDetailsSettings()
+  }
+
+  private fun openAppDetailsSettings(): Boolean {
+    val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+      addCategory(Intent.CATEGORY_DEFAULT)
+      data = android.net.Uri.fromParts("package", packageName, null)
+    }
+    return tryStartSettingsIntent(detailsIntent)
+  }
+
+  private fun tryStartSettingsIntent(intent: Intent): Boolean {
+    return try {
+      startActivity(intent)
+      Log.d("BuildahomeSettings", "Started ${intent.action}")
+      true
+    } catch (e: Exception) {
+      Log.w("BuildahomeSettings", "Direct startActivity failed for ${intent.action}: ${e.message}")
+      try {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        Log.d("BuildahomeSettings", "Started ${intent.action}")
+        true
+      } catch (e2: Exception) {
+        Log.w("BuildahomeSettings", "Fallback startActivity failed for ${intent.action}: ${e2.message}")
+        false
       }
     }
   }

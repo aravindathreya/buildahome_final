@@ -8,7 +8,9 @@ import 'package:percent_indicator/linear_percent_indicator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app_theme.dart';
+import 'payment_stages.dart';
 import 'services/data_provider.dart';
+import 'services/legacy_api_auth.dart';
 import 'widgets/themed_scaffold.dart';
 import 'user_facing_error.dart';
 
@@ -41,6 +43,8 @@ class TaskScreen extends State<TaskScreenClass> {
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
   String? _currentRole;
+  // Same payment-stage list as the Payments screen (Sales SOP projects).
+  List<PaymentStage> _milestoneStages = [];
   static const Duration _requestTimeout = Duration(seconds: 20);
 
   bool get _isSiteEngineer {
@@ -55,6 +59,7 @@ class TaskScreen extends State<TaskScreenClass> {
     super.initState();
     _loadCurrentRole();
     _loadTasks();
+    unawaited(_loadPaymentStages());
   }
 
   Future<void> _loadCurrentRole() async {
@@ -65,8 +70,26 @@ class TaskScreen extends State<TaskScreenClass> {
     });
   }
 
+  Future<void> _loadPaymentStages() async {
+    try {
+      final projectId = await _ensureProjectId();
+      if (projectId == null) return;
+      final url =
+          'https://office1.buildahome.in/API/get_payment_stages?project_id=$projectId${await legacyApiTokenQuery()}';
+      final response = await http.get(Uri.parse(url)).timeout(_requestTimeout);
+      if (response.statusCode != 200) return;
+      final result = parsePaymentStagesResponse(jsonDecode(response.body));
+      if (!mounted) return;
+      setState(() => _milestoneStages = result.stages);
+    } catch (e) {
+      // Older server, no access, or offline: the work schedule still shows.
+      print('[Scheduler] Payment schedule unavailable: $e');
+    }
+  }
+
   Future<void> _loadTasks({bool showLoader = true}) async {
     if (!mounted) return;
+    unawaited(_loadPaymentStages());
     
     if (showLoader) {
       setState(() {
@@ -183,16 +206,20 @@ class TaskScreen extends State<TaskScreenClass> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final stats = _computeStats(_tasks);
-    final filteredTasks = _filterTasks(_tasks);
+    // Sales SOP: payment stages sit in this same list. No extra table.
+    // Other projects have no stages, so the list is unchanged.
+    final displayTasks = mergeScheduleTasksWithStages(_tasks, _milestoneStages);
+    final stats = _computeStats(displayTasks);
+    final filteredTasks = _filterTasks(displayTasks);
+    final hasDisplayTasks = displayTasks.isNotEmpty;
     final showFilteredEmpty = !_isLoading &&
         _errorMessage == null &&
-        (_tasks?.isNotEmpty ?? false) &&
+        hasDisplayTasks &&
         filteredTasks.isEmpty &&
         !_isSiteEngineer;
-    final recentlyClosed = _recentlyClosedTasks(_tasks);
-    final ongoing = _ongoingTasks(_tasks);
-    final future = _futureTasks(_tasks);
+    final recentlyClosed = _recentlyClosedTasks(displayTasks);
+    final ongoing = _ongoingTasks(displayTasks);
+    final future = _futureTasks(displayTasks);
 
     return RefreshIndicator(
       color: AppTheme.getPrimaryColor(context),
@@ -203,7 +230,7 @@ class TaskScreen extends State<TaskScreenClass> {
         children: [
           _buildHeader(theme),
           const SizedBox(height: 16),
-          if (_tasks != null && _tasks!.isNotEmpty) ...[
+          if (hasDisplayTasks) ...[
             _buildSummaryCards(stats),
             const SizedBox(height: 16),
             if (!_isSiteEngineer) ...[
@@ -214,17 +241,17 @@ class TaskScreen extends State<TaskScreenClass> {
             ],
           ],
           if (_errorMessage != null) _buildErrorCard(_errorMessage!),
-          if (_isLoading && (_tasks == null || _tasks!.isEmpty))
+          if (_isLoading && !hasDisplayTasks)
             _buildSkeletonLoader(),
           if (!_isLoading &&
               _errorMessage == null &&
-              (_tasks == null || _tasks!.isEmpty))
+              !hasDisplayTasks)
             _buildEmptyState(),
           if (showFilteredEmpty)
             _buildFilteredEmptyState(isSearchEmpty: _isSearching),
           if (!_isLoading &&
               _isSiteEngineer &&
-              (_tasks?.isNotEmpty ?? false)) ...[
+              hasDisplayTasks) ...[
             _buildSiteEngineerSection(
               title: 'Recently closed',
               subtitle: 'Last 5 completed tasks',
@@ -256,14 +283,7 @@ class TaskScreen extends State<TaskScreenClass> {
                     ? SlideDirection.leftToRight
                     : SlideDirection.rightToLeft,
                 duration: const Duration(milliseconds: 450),
-                child: TaskItem(
-                  task['task_name'].toString(),
-                  task['start_date'].toString(),
-                  task['end_date'].toString(),
-                  task['sub_tasks'].toString(),
-                  task['progress'].toString(),
-                  task['s_note'].toString(),
-                ),
+                child: _taskItemFrom(task),
               );
             }),
         ],
@@ -355,14 +375,7 @@ class TaskScreen extends State<TaskScreenClass> {
                   ? SlideDirection.leftToRight
                   : SlideDirection.rightToLeft,
               duration: const Duration(milliseconds: 450),
-              child: TaskItem(
-                task['task_name'].toString(),
-                task['start_date'].toString(),
-                task['end_date'].toString(),
-                task['sub_tasks'].toString(),
-                task['progress'].toString(),
-                task['s_note'].toString(),
-              ),
+              child: _taskItemFrom(task),
             );
           }),
       ],
@@ -761,8 +774,22 @@ class TaskScreen extends State<TaskScreenClass> {
       final name = task['task_name']?.toString().toLowerCase() ?? '';
       final note = task['s_note']?.toString().toLowerCase() ?? '';
       final dates = '${task['start_date'] ?? ''} ${task['end_date'] ?? ''}'.toLowerCase();
-      return name.contains(query) || note.contains(query) || dates.contains(query);
+      final payment = '${task['payment_status'] ?? ''} ${task['payment_status_label'] ?? ''}'.toLowerCase();
+      return name.contains(query) || note.contains(query) || dates.contains(query) || payment.contains(query);
     }).toList();
+  }
+
+  TaskItem _taskItemFrom(dynamic task) {
+    return TaskItem(
+      task['task_name'].toString(),
+      task['start_date'].toString(),
+      task['end_date'].toString(),
+      task['sub_tasks'].toString(),
+      task['progress'].toString(),
+      task['s_note'].toString(),
+      paymentStatus: task['payment_status']?.toString(),
+      paymentStatusLabel: task['payment_status_label']?.toString(),
+    );
   }
 
   bool get _isSearching => _searchQuery.trim().isNotEmpty;
@@ -898,11 +925,13 @@ class TaskItem extends StatefulWidget {
   final String _subTasks;
   final String _progressStr;
   final String note;
+  final String? paymentStatus;
+  final String? paymentStatusLabel;
 
-  TaskItem(this._taskName, this._startDate, this._endDate, this._subTasks, this._progressStr, this.note);
+  TaskItem(this._taskName, this._startDate, this._endDate, this._subTasks, this._progressStr, this.note, {this.paymentStatus, this.paymentStatusLabel});
 
   @override
-  TaskItemWidget createState() => TaskItemWidget(_taskName, _startDate, _endDate, _progressStr, _subTasks, note);
+  TaskItemWidget createState() => TaskItemWidget(_taskName, _startDate, _endDate, _progressStr, _subTasks, note, paymentStatus: paymentStatus, paymentStatusLabel: paymentStatusLabel);
 }
 
 class TaskItemWidget extends State<TaskItem> {
@@ -912,11 +941,13 @@ class TaskItemWidget extends State<TaskItem> {
   String _subTasks;
   String _progressStr;
   String note;
+  String? paymentStatus;
+  String? paymentStatusLabel;
 
   bool _expanded = false;
   late List<String> notes;
 
-  TaskItemWidget(this._taskName, this._startDate, this._endDate, this._progressStr, this._subTasks, this.note);
+  TaskItemWidget(this._taskName, this._startDate, this._endDate, this._progressStr, this._subTasks, this.note, {this.paymentStatus, this.paymentStatusLabel});
 
   @override
   void initState() {
@@ -937,17 +968,43 @@ class TaskItemWidget extends State<TaskItem> {
     final progressValue = _progress();
     final isCompleted = progressValue >= 0.99;
     final isUpcoming = progressValue <= 0.01;
-    final statusLabel = isCompleted
+    var statusLabel = isCompleted
         ? 'Completed'
         : isUpcoming
             ? 'Upcoming'
             : 'In progress';
-    final statusColor = isCompleted
+    var statusColor = isCompleted
         ? Colors.green[600]!
         : isUpcoming
             ? Colors.red[600]!
             : Colors.orange[600]!;
-    final statusIcon = isCompleted ? Icons.check : (isUpcoming ? Icons.pending : Icons.run_circle);
+    var statusIcon = isCompleted ? Icons.check : (isUpcoming ? Icons.pending : Icons.run_circle);
+    final rawPayment = (paymentStatus ?? '').trim();
+    if (rawPayment.isNotEmpty) {
+      final status = normalizePaymentStageStatus(rawPayment);
+      statusLabel = status == 'schedule'
+          ? 'Schedule'
+          : ((paymentStatusLabel ?? '').trim().isEmpty
+              ? paymentStageLabel(status)
+              : paymentStatusLabel!.trim());
+      switch (status) {
+        case 'paid':
+          statusColor = Colors.green[600]!;
+          statusIcon = Icons.check;
+          break;
+        case 'in review':
+          statusColor = const Color(0xFF4F46E5);
+          statusIcon = Icons.hourglass_top;
+          break;
+        case 'schedule':
+          statusColor = Colors.grey[600]!;
+          statusIcon = Icons.event_note;
+          break;
+        default:
+          statusColor = Colors.red[600]!;
+          statusIcon = Icons.pending;
+      }
+    }
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 8),

@@ -744,6 +744,38 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
 
     if (!mounted) return;
     _upsertMessage(mapped);
+    // The chat is open and on screen, so this message is read right now.
+    // Without this the server keeps it unread and the badge comes back.
+    if (!mapped.isMine && mapped.id.isNotEmpty) {
+      _markLiveRead(mapped.id);
+    }
+  }
+
+  bool _liveReadInFlight = false;
+  String? _liveReadPendingId;
+
+  /// Marks messages that arrive while this chat is open as read on the server.
+  /// Calls are coalesced so a burst of messages sends one request at a time.
+  Future<void> _markLiveRead(String messageId) async {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state != null && state != AppLifecycleState.resumed) return;
+    _liveReadPendingId = messageId;
+    if (_liveReadInFlight) return;
+    _liveReadInFlight = true;
+    try {
+      while (_liveReadPendingId != null) {
+        final target = _liveReadPendingId!;
+        _liveReadPendingId = null;
+        await _api.markConversationRead(
+          _conversationId,
+          upToMessageId: target,
+        );
+        if (!mounted) break;
+        ChatV1Controller.instance.markConversationSeen(_conversationId);
+      }
+    } finally {
+      _liveReadInFlight = false;
+    }
   }
 
   void _onAttachmentUploaded(dynamic data) async {

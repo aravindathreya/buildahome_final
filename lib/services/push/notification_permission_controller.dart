@@ -9,6 +9,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../app_navigator.dart';
+import '../location_service.dart';
 import '../permission_disclosure.dart';
 import 'notification_permission_policy.dart';
 import 'push_notification_service.dart';
@@ -64,26 +65,33 @@ class NotificationPermissionController {
     WidgetsBinding.instance.addObserver(_resumeRefresher!);
   }
 
-  /// Asks for permission, then opens this app's notification settings if
-  /// they are still off.
-  /// After a denial the OS will not show its dialog again (or showing it
-  /// again just annoys the user), so go straight to settings.
+  /// Asks for permission (on iOS so the Settings row exists) or opens this
+  /// app's notification settings directly on Android after disclosure.
   Future<void> enable() async {
+    _listenForResume();
     try {
       final status = await Permission.notification.status;
       if (NotificationPermissionPolicy.shouldRequestSystemDialog(
         permissionStatusName: status.name,
       )) {
-        final accepted =
-            await showPermissionDisclosure(PermissionDisclosure.notifications);
+        final accepted = await showPermissionDisclosure(
+          PermissionDisclosure.notifications,
+          onAccepted: Platform.isAndroid ? openSettings : null,
+        );
         if (!accepted) return;
+        if (Platform.isAndroid) {
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 400));
       }
-      await Permission.notification.request();
-      await FirebaseMessaging.instance.requestPermission(
-        alert: true,
-        badge: true,
-        sound: true,
-      );
+      if (Platform.isIOS) {
+        await Permission.notification.request();
+        await FirebaseMessaging.instance.requestPermission(
+          alert: true,
+          badge: true,
+          sound: true,
+        );
+      }
     } catch (_) {}
     final enabled = await _notificationsEnabled();
     if (!enabled) {
@@ -131,11 +139,19 @@ class NotificationPermissionController {
         if (_missedDialogAttempts >= 4) askedThisSession = true;
         return;
       }
-      final accepted =
-          await showPermissionDisclosure(PermissionDisclosure.notifications);
+      final accepted = await showPermissionDisclosure(
+        PermissionDisclosure.notifications,
+        onAccepted: Platform.isAndroid ? openSettings : null,
+      );
       if (!accepted) {
         askedThisSession = true;
         await refresh();
+        return;
+      }
+
+      if (Platform.isAndroid) {
+        askedThisSession = true;
+        _listenForResume();
         return;
       }
 
@@ -288,15 +304,51 @@ class NotificationPermissionController {
     }
   }
 
-  /// Opens this app's notification settings.
+  /// Opens this app's notification settings, falling back to App Info /
+  /// permission settings if the OEM ignores the notification-settings intent.
   Future<void> openSettings() async {
+    var nativeOpened = false;
+    final leftForeground = Completer<bool>();
+    final watcher = _SettingsLaunchWatcher(() {
+      if (!leftForeground.isCompleted) leftForeground.complete(true);
+    });
+    WidgetsBinding.instance.addObserver(watcher);
     try {
-      final opened = await _channel.invokeMethod<bool>('open');
-      if (opened == true) return;
+      try {
+        nativeOpened = (await _channel.invokeMethod<bool>('open')) == true;
+      } catch (_) {
+        nativeOpened = false;
+      }
+      if (nativeOpened) {
+        final transitioned = await leftForeground.future.timeout(
+          const Duration(milliseconds: 700),
+          onTimeout: () => false,
+        );
+        if (transitioned) return;
+      }
+    } finally {
+      WidgetsBinding.instance.removeObserver(watcher);
+    }
+    try {
+      if (await LocationService.openBackgroundLocationSettings()) return;
     } catch (_) {}
     try {
       await openAppSettings();
     } catch (_) {}
+  }
+}
+
+class _SettingsLaunchWatcher with WidgetsBindingObserver {
+  _SettingsLaunchWatcher(this.onLeftForeground);
+  final VoidCallback onLeftForeground;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      onLeftForeground();
+    }
   }
 }
 

@@ -604,9 +604,7 @@ class ChatV1DocMessage {
       id: (raw['id'] ?? '').toString(),
       author: (raw['author'] ?? raw['author_name'] ?? '').toString(),
       body: (raw['body'] ?? raw['text'] ?? '').toString(),
-      createdAt: DateTime.tryParse(
-            (raw['created_at'] ?? raw['createdAt'] ?? '').toString(),
-          ) ??
+      createdAt: parseChatDateTime(raw['created_at'] ?? raw['createdAt']) ??
           DateTime.now(),
       own: raw['own'] == true,
       attachments: atts,
@@ -777,13 +775,9 @@ class ChatV1DocRequest {
       pdfUrl: (raw['pdf_url'] ?? raw['pdfDataUrl'] ?? raw['pdf_data_url'])
           ?.toString(),
       createdBy: createdBy,
-      createdAt: DateTime.tryParse(
-            (raw['created_at'] ?? raw['createdAt'] ?? '').toString(),
-          ) ??
+      createdAt: parseChatDateTime(raw['created_at'] ?? raw['createdAt']) ??
           DateTime.now(),
-      updatedAt: DateTime.tryParse(
-            (raw['updated_at'] ?? raw['updatedAt'] ?? '').toString(),
-          ) ??
+      updatedAt: parseChatDateTime(raw['updated_at'] ?? raw['updatedAt']) ??
           DateTime.now(),
       status: status,
       unread: raw['unread'] == true,
@@ -802,3 +796,20 @@ class ChatV1DocRequest {
   }
 }
 
+
+
+/// Same UTC-naive rule as [ChatV1Utils.parseDate], kept here to avoid a
+/// circular import with chat_v1_utils.dart.
+DateTime? parseChatDateTime(dynamic value) {
+  if (value == null) return null;
+  if (value is DateTime) return value;
+  var raw = value.toString().trim();
+  if (raw.isEmpty || raw.toLowerCase() == 'null') return null;
+  if (raw.endsWith('Z') || raw.endsWith('z') || RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(raw)) {
+    return DateTime.tryParse(raw);
+  }
+  if (raw.contains(' ') && !raw.contains('T')) {
+    raw = raw.replaceFirst(' ', 'T');
+  }
+  return DateTime.tryParse('${raw}Z') ?? DateTime.tryParse(raw);
+}

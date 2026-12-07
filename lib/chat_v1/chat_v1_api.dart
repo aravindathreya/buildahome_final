@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/api_http.dart';
 import '../services/session_manager.dart';
+import 'chat_v1_utils.dart';
 
 /// REST client for `/api/v1/chat` (ERP session cookie + mobile api_token).
 class ChatV1Api {
@@ -259,16 +260,18 @@ class ChatV1Api {
       'context_id': contextId,
     };
     try {
-      final mixed = await _listConversationPages(scoped, pageSize: pageSize);
-      var channels = const <Map<String, dynamic>>[];
-      try {
-        channels = await _listConversationPages(
-          {...scoped, 'conversation_type': 'channel'},
+      final results = await Future.wait([
+        _listConversationPages(scoped, pageSize: pageSize),
+        _listConversationPages(
+          {...scoped, 'conversation_type': 'channel', 'skip_hydrate': '1'},
           pageSize: pageSize,
-        );
-      } catch (e) {
-        print('[ChatV1Api] Channel list warning (using mixed list): $e');
-      }
+        ).catchError((Object e) {
+          print('[ChatV1Api] Channel list warning (using mixed list): $e');
+          return const <Map<String, dynamic>>[];
+        }),
+      ]);
+      final mixed = results[0];
+      final channels = results[1];
       return _mergeConversationRows([...channels, ...mixed]);
     } on ChatV1ApiException catch (e) {
       // Older servers block Client on context-scoped list even when they are
@@ -1176,7 +1179,7 @@ class ChatProjectUnread {
             ? (row['last_message'] as Map)['created_at']
             : null) ??
         row['updated_at'];
-    return DateTime.tryParse(raw?.toString() ?? '') ??
+    return ChatV1Utils.parseDate(raw) ??
         DateTime.fromMillisecondsSinceEpoch(0);
   }
 }

@@ -35,6 +35,7 @@ import 'services/capture_time.dart';
 import 'services/camera_capture_recovery.dart';
 import 'services/camera_permission.dart';
 import 'services/mobile_live_test_workflow.dart';
+import 'services/mobile_team_tasks_service.dart';
 import 'services/multi_material_site_proof_service.dart';
 import 'site_proof_multi/multi_material_site_proof_screen.dart';
 import 'widgets/searchable_select.dart';
@@ -46,6 +47,7 @@ import 'indent_task_material.dart';
 import 'widgets/indent_site_proof_summary_card.dart';
 import 'widgets/location_required_dialog.dart';
 import 'widgets/modern_task_card.dart';
+import 'widgets/team_tasks_header.dart';
 import 'widgets/site_proof_partial_delivery_dialogs.dart';
 import 'widgets/themed_scaffold.dart';
 import 'widgets/skeleton_loader.dart';
@@ -1718,6 +1720,19 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   bool _showAssignedToMeOnly = false;
   bool _showCreatedByMeOnly = false;
 
+  // Team tasks (hierarchy): PM / PC / APC see their juniors' tasks too.
+  bool _teamScope = false;
+  bool _teamRoleEligible = false;
+  bool _teamServerEligible = true;
+  bool _teamLoading = false;
+  bool _teamLoadedOnce = false;
+  String? _teamError;
+  List<dynamic> _teamTasks = <dynamic>[];
+  List<MobileTeamMember> _teamMembers = <MobileTeamMember>[];
+  List<MobileTeamProject> _teamProjects = <MobileTeamProject>[];
+  String? _selectedTeamMemberId;
+  String? _selectedTeamMemberName;
+
   static const Set<String> _pendingStatuses = {
     'pending',
     'scheduled',
@@ -1730,8 +1745,21 @@ class _MyTasksScreenState extends State<MyTasksScreen>
 
   bool get _hasActiveFilters =>
       _selectedProjectId != null ||
+      _selectedTeamMemberId != null ||
       _showAssignedToMeOnly ||
       _showCreatedByMeOnly;
+
+  /// Team tab is shown for eligible roles that have juniors (or while we are
+  /// still finding out). Users with no team never see it.
+  bool get _showTeamTab =>
+      _teamRoleEligible &&
+      _teamServerEligible &&
+      (!_teamLoadedOnce ||
+          _teamMembers.isNotEmpty ||
+          _teamTasks.isNotEmpty ||
+          _teamError != null);
+
+  bool get _isTeamScope => _teamScope && _showTeamTab && !widget.embedded;
 
   String _tasksListSignature(List<dynamic> tasks) {
     return tasks.whereType<Map>().map((task) {
@@ -1793,6 +1821,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       });
     });
     _loadCurrentUserId();
+    unawaited(_loadTeamTasks());
     if (widget.onRefresh == null) {
       unawaited(_reloadOutstandingPaymentTask());
     }
@@ -1890,7 +1919,77 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       _currentUserId =
           prefs.getString('userId') ?? prefs.getString('user_id');
       _currentUserRole = prefs.getString('role');
+      _teamRoleEligible = isMobileTeamTasksEligibleRole(_currentUserRole);
     });
+  }
+
+  /// Loads the junior hierarchy tasks from /API/mobile/team-tasks.
+  Future<void> _loadTeamTasks({bool silent = false}) async {
+    if (widget.embedded || _teamLoading) return;
+    if (!silent && mounted) {
+      setState(() {
+        _teamLoading = true;
+        _teamError = null;
+      });
+    } else {
+      _teamLoading = true;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final role = prefs.getString('role');
+      final roleEligible = isMobileTeamTasksEligibleRole(role);
+      if (!roleEligible) {
+        if (!mounted) return;
+        setState(() {
+          _teamRoleEligible = false;
+          _teamLoading = false;
+          _teamLoadedOnce = true;
+        });
+        return;
+      }
+      final response = await MobileTeamTasksService().fetchTeamTasks();
+      if (!mounted) return;
+      setState(() {
+        _teamRoleEligible = true;
+        _teamLoading = false;
+        if (response == null) {
+          _teamError = 'Could not load team tasks. Please log in again.';
+          return;
+        }
+        _teamLoadedOnce = true;
+        _teamError = null;
+        _teamServerEligible = response.eligible;
+        _teamMembers = response.teamMembers;
+        _teamProjects = response.projects;
+        _teamTasks = List<dynamic>.from(response.teamTasks);
+        final memberId = _selectedTeamMemberId;
+        if (memberId != null &&
+            !_teamMembers.any((m) => m.userId.toString() == memberId)) {
+          _selectedTeamMemberId = null;
+          _selectedTeamMemberName = null;
+        }
+      });
+    } catch (e) {
+      debugPrint('[MyTasks] team tasks load failed: $e');
+      if (!mounted) return;
+      final reason = e is MobileTeamTasksException
+          ? e.describe(verbose: kDebugMode)
+          : (e is TimeoutException
+              ? 'Request timed out'
+              : (kDebugMode ? e.toString() : ''));
+      setState(() {
+        _teamLoading = false;
+        _teamError = 'Could not load team tasks'
+            '${reason.isEmpty ? '' : ' ($reason)'}. Pull down to retry.';
+      });
+    }
+  }
+
+  Future<void> _refreshAll() async {
+    await Future.wait<void>([
+      _refreshTasks(),
+      _loadTeamTasks(silent: true),
+    ]);
   }
 
   @override
@@ -1903,8 +2002,9 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   }
 
   List<Map<String, dynamic>> _applyTaskFilters(
-    Iterable<Map> source,
-  ) {
+    Iterable<Map> source, {
+    bool team = false,
+  }) {
     final query = _searchController.text.toLowerCase().trim();
     return source
         .where((task) {
@@ -1915,8 +2015,14 @@ class _MyTasksScreenState extends State<MyTasksScreen>
               if (!isTaskForProject(task, _selectedProjectId!)) return false;
             }
 
-            if (_showAssignedToMeOnly && _currentUserId != null) {
+            if (!team && _showAssignedToMeOnly && _currentUserId != null) {
               if (!isTaskAssignedToUser(task, _currentUserId!)) return false;
+            }
+
+            if (team && _selectedTeamMemberId != null) {
+              if (!isTaskAssignedToUser(task, _selectedTeamMemberId!)) {
+                return false;
+              }
             }
 
             if (_showCreatedByMeOnly && _currentUserId != null) {
@@ -1969,7 +2075,116 @@ class _MyTasksScreenState extends State<MyTasksScreen>
             .where((task) => _completedStatuses.contains(_taskStatus(task))),
       );
 
+  List<Map<String, dynamic>> get _teamPendingTasks => _applyTaskFilters(
+        _teamTasks
+            .whereType<Map>()
+            .where((task) => _pendingStatuses.contains(_taskStatus(task))),
+        team: true,
+      );
+
+  List<Map<String, dynamic>> get _teamCompletedTasks => _applyTaskFilters(
+        _teamTasks
+            .whereType<Map>()
+            .where((task) => _completedStatuses.contains(_taskStatus(task))),
+        team: true,
+      );
+
   String _taskStatus(Map task) => normalizeTaskStatusValue(task);
+
+  /// Distinct projects present in the current scope's tasks.
+  List<TaskPickOption> _projectOptions({required bool team}) {
+    final byId = <String, String>{};
+    void collect(Iterable<dynamic> tasks) {
+      for (final raw in tasks.whereType<Map>()) {
+        final id = raw['project_id']?.toString().trim() ?? '';
+        if (id.isEmpty || id == '0' || id == 'null') continue;
+        final name = taskProjectDisplayName(raw) ??
+            raw['project_name']?.toString().trim() ??
+            '';
+        if (!byId.containsKey(id) || (byId[id]!.isEmpty && name.isNotEmpty)) {
+          byId[id] = name;
+        }
+      }
+    }
+
+    collect(team ? _teamTasks : _tasks);
+    if (team) {
+      for (final p in _teamProjects) {
+        byId.putIfAbsent(p.projectId, () => p.projectName);
+      }
+    }
+    final entries = byId.entries.toList()
+      ..sort((a, b) => (a.value.isEmpty ? 'zzz${a.key}' : a.value)
+          .toLowerCase()
+          .compareTo(
+              (b.value.isEmpty ? 'zzz${b.key}' : b.value).toLowerCase()));
+    return [
+      const TaskPickOption(id: null, label: 'All projects'),
+      for (final e in entries)
+        TaskPickOption(
+          id: e.key,
+          label: e.value.isEmpty ? 'Project ${e.key}' : e.value,
+        ),
+    ];
+  }
+
+  Future<void> _pickProject() async {
+    final options = _projectOptions(team: _isTeamScope);
+    final picked = await showTaskPickerSheet(
+      context,
+      title: 'Project',
+      options: options,
+      selectedId: _selectedProjectId,
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _selectedProjectId = picked.id;
+      _selectedProjectName = picked.id == null ? null : picked.label;
+    });
+  }
+
+  Future<void> _pickTeamMember() async {
+    final pendingByMember = <String, int>{};
+    for (final raw in _teamTasks.whereType<Map>()) {
+      if (!_pendingStatuses.contains(_taskStatus(raw))) continue;
+      final id = raw['assigned_to']?.toString() ?? '';
+      pendingByMember[id] = (pendingByMember[id] ?? 0) + 1;
+    }
+    final options = <TaskPickOption>[
+      const TaskPickOption(id: null, label: 'All team members'),
+      for (final m in _teamMembers)
+        TaskPickOption(
+          id: m.userId.toString(),
+          label: m.displayName,
+          caption: [
+            if (m.role.isNotEmpty) m.role,
+            '${pendingByMember[m.userId.toString()] ?? 0} pending',
+          ].join(' · '),
+        ),
+    ];
+    final picked = await showTaskPickerSheet(
+      context,
+      title: 'Team member',
+      options: options,
+      selectedId: _selectedTeamMemberId,
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _selectedTeamMemberId = picked.id;
+      _selectedTeamMemberName = picked.id == null ? null : picked.label;
+    });
+  }
+
+  void _setTeamScope(bool team) {
+    if (_teamScope == team) return;
+    setState(() {
+      _teamScope = team;
+      if (!team) {
+        _selectedTeamMemberId = null;
+        _selectedTeamMemberName = null;
+      }
+    });
+  }
 
   void _toggleSearch() {
     setState(() {
@@ -2082,6 +2297,8 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                               setSheetState(() {
                                 _selectedProjectId = null;
                                 _selectedProjectName = null;
+                                _selectedTeamMemberId = null;
+                                _selectedTeamMemberName = null;
                                 _showAssignedToMeOnly = false;
                                 _showCreatedByMeOnly = false;
                               });
@@ -2289,6 +2506,18 @@ class _MyTasksScreenState extends State<MyTasksScreen>
         next['can_update'] = false;
         return next;
       }).toList();
+      _teamTasks = _teamTasks.map((raw) {
+        if (raw is! Map) return raw;
+        if (raw['id']?.toString() != id) return raw;
+        final next = Map<String, dynamic>.from(raw);
+        next['status'] = 'completed';
+        next['workflow_status'] = 'completed';
+        next['workflow_status_label'] = 'Completed';
+        next['can_complete_workflow_task'] = false;
+        next['can_update_workflow_task'] = false;
+        next['can_update'] = false;
+        return next;
+      }).toList();
       _tasksSignature = _tasksListSignature(_tasks);
     });
   }
@@ -2297,10 +2526,61 @@ class _MyTasksScreenState extends State<MyTasksScreen>
     _markWorkflowTaskCompletedLocally(taskId);
   }
 
+  /// One Pending / Completed list for the current scope with pull-to-refresh
+  /// and loading / error states for team tasks.
+  Widget _buildScopedList({
+    required bool completed,
+    required List<Map<String, dynamic>> tasks,
+    required String emptyMessage,
+  }) {
+    final team = _isTeamScope;
+    Widget child;
+    if (team && _teamTasks.isEmpty && _teamLoading && !_teamLoadedOnce) {
+      child = const TaskInlineMessage(
+        icon: Icons.groups_2_outlined,
+        title: 'Loading team tasks',
+        message: 'Fetching tasks assigned to your team…',
+        loading: true,
+      );
+    } else if (team && _teamTasks.isEmpty && _teamError != null) {
+      child = TaskInlineMessage(
+        icon: Icons.cloud_off_rounded,
+        title: 'Team tasks unavailable',
+        message: _teamError!,
+        onRetry: () => _loadTeamTasks(),
+      );
+    } else {
+      child = _TaskList(
+        tasks: tasks,
+        emptyTitle: completed ? 'No completed tasks' : 'No pending tasks',
+        emptyMessage: emptyMessage,
+        emptyIcon: completed ? Icons.task_alt : Icons.pending_actions,
+        onWorkflowActionCompleted: _refreshAll,
+        onWorkflowTaskFinished: _onWorkflowTaskFinished,
+        showWorkflowActions: !completed,
+        focusTaskId: widget.focusTaskId,
+      );
+    }
+    return RefreshIndicator(
+      onRefresh: _refreshAll,
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final pendingTasks = _pendingTasks;
-    final completedTasks = _completedTasks;
+    final isTeamScope = _isTeamScope;
+    final myPendingTasks = _pendingTasks;
+    final myCompletedTasks = _completedTasks;
+    final teamPendingTasks = _showTeamTab ? _teamPendingTasks : const <Map<String, dynamic>>[];
+    final teamCompletedTasks = _showTeamTab ? _teamCompletedTasks : const <Map<String, dynamic>>[];
+    final pendingTasks = isTeamScope ? teamPendingTasks : myPendingTasks;
+    final completedTasks = isTeamScope ? teamCompletedTasks : myCompletedTasks;
+    final showTeamTab = _showTeamTab && !widget.embedded;
+    final combinedPending =
+        myPendingTasks.length + (showTeamTab ? teamPendingTasks.length : 0);
+    final combinedCompleted = myCompletedTasks.length +
+        (showTeamTab ? teamCompletedTasks.length : 0);
 
     // Match ThemedScaffold: white only on the dark admin chrome; otherwise the
     // app bar is the (light in light mode) surface, so use the primary text.
@@ -2312,10 +2592,14 @@ class _MyTasksScreenState extends State<MyTasksScreen>
     final hasSearchQuery = _searchController.text.trim().isNotEmpty;
     final emptyPendingMessage = hasSearchQuery || _hasActiveFilters
         ? 'No pending tasks match your search or filters.'
-        : 'Pending tasks for this project will appear here.';
+        : isTeamScope
+            ? 'Pending tasks assigned to your team will appear here.'
+            : 'Pending tasks for this project will appear here.';
     final emptyCompletedMessage = hasSearchQuery || _hasActiveFilters
         ? 'No completed tasks match your search or filters.'
-        : 'Completed tasks will appear here once they are finished.';
+        : isTeamScope
+            ? 'Tasks your team has finished will appear here.'
+            : 'Completed tasks will appear here once they are finished.';
 
     final pendingList = _TaskList(
       tasks: pendingTasks,
@@ -2388,7 +2672,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
     }
 
     return ThemedScaffold(
-      title: 'My tasks',
+      title: 'My Tasks',
       headerDrop: 15,
       automaticallyImplyLeading: false,
       leading: IconButton(
@@ -2425,11 +2709,11 @@ class _MyTasksScreenState extends State<MyTasksScreen>
             child: Icon(Icons.tune_rounded, color: appBarFg, size: 22),
           ),
         ),
-        if (widget.onRefresh != null)
+        if (widget.onRefresh != null || showTeamTab)
           IconButton(
             tooltip: 'Refresh',
-            onPressed: _isRefreshing ? null : _refreshTasks,
-            icon: _isRefreshing
+            onPressed: (_isRefreshing || _teamLoading) ? null : _refreshAll,
+            icon: (_isRefreshing || _teamLoading)
                 ? SizedBox(
                     height: 18,
                     width: 18,
@@ -2521,6 +2805,16 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                           });
                         },
                       ),
+                    if (_selectedTeamMemberId != null)
+                      _ActiveFilterChip(
+                        label: _selectedTeamMemberName ?? 'Team member',
+                        onClear: () {
+                          setState(() {
+                            _selectedTeamMemberId = null;
+                            _selectedTeamMemberName = null;
+                          });
+                        },
+                      ),
                     if (_showAssignedToMeOnly)
                       _ActiveFilterChip(
                         label: 'Assigned to me',
@@ -2549,7 +2843,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                   children: [
                     Expanded(
                       child: TaskSummaryStatCard(
-                        value: '${pendingTasks.length}',
+                        value: '$combinedPending',
                         label: 'Pending tasks',
                         icon: Icons.assignment_outlined,
                         iconColor: const Color(0xFFEAB308),
@@ -2561,7 +2855,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                     const SizedBox(width: 10),
                     Expanded(
                       child: TaskSummaryStatCard(
-                        value: '${completedTasks.length}',
+                        value: '$combinedCompleted',
                         label: 'Completed tasks',
                         icon: Icons.check_circle_outline_rounded,
                         iconColor: const Color(0xFF34D399),
@@ -2575,6 +2869,57 @@ class _MyTasksScreenState extends State<MyTasksScreen>
               },
             ),
           ),
+          if (showTeamTab)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
+              child: AnimatedBuilder(
+                animation: _tabController,
+                builder: (context, _) {
+                  final isPending = _tabController.index == 0;
+                  final myCount = isPending
+                      ? myPendingTasks.length
+                      : myCompletedTasks.length;
+                  final teamCount = isPending
+                      ? teamPendingTasks.length
+                      : teamCompletedTasks.length;
+                  final teamCountLabel =
+                      (!_teamLoadedOnce && _teamError == null) ? '…' : '$teamCount';
+                  return TaskScopeToggle(
+                    myLabel: 'My tasks ($myCount)',
+                    teamLabel: 'Team tasks ($teamCountLabel)',
+                    teamSelected: isTeamScope,
+                    onChanged: _setTeamScope,
+                  );
+                },
+              ),
+            ),
+          if (showTeamTab)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
+              child: Row(
+                children: [
+                  if (isTeamScope) ...[
+                    Expanded(
+                      child: TaskDropdownChip(
+                        icon: Icons.groups_2_outlined,
+                        label: _selectedTeamMemberName ?? 'Team',
+                        active: _selectedTeamMemberId != null,
+                        onTap: _teamMembers.isEmpty ? null : _pickTeamMember,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: TaskDropdownChip(
+                      icon: Icons.business_center_outlined,
+                      label: _selectedProjectName ?? 'Project',
+                      active: _selectedProjectId != null,
+                      onTap: _pickProject,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
             child: AnimatedBuilder(
@@ -2602,24 +2947,15 @@ class _MyTasksScreenState extends State<MyTasksScreen>
             child: TabBarView(
               controller: _tabController,
               children: [
-                _TaskList(
+                _buildScopedList(
+                  completed: false,
                   tasks: pendingTasks,
-                  emptyTitle: 'No pending tasks',
                   emptyMessage: emptyPendingMessage,
-                  emptyIcon: Icons.pending_actions,
-                  onWorkflowActionCompleted: _refreshTasks,
-                  onWorkflowTaskFinished: _onWorkflowTaskFinished,
-                  focusTaskId: widget.focusTaskId,
                 ),
-                _TaskList(
+                _buildScopedList(
+                  completed: true,
                   tasks: completedTasks,
-                  emptyTitle: 'No completed tasks',
                   emptyMessage: emptyCompletedMessage,
-                  emptyIcon: Icons.task_alt,
-                  onWorkflowActionCompleted: _refreshTasks,
-                  onWorkflowTaskFinished: _onWorkflowTaskFinished,
-                  showWorkflowActions: false,
-                  focusTaskId: widget.focusTaskId,
                 ),
               ],
             ),
@@ -2709,6 +3045,7 @@ class _TaskList extends StatelessWidget {
   Widget build(BuildContext context) {
     if (tasks.isEmpty) {
       return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(18, 8, 18, 28),
         children: [
           _EmptyTasksState(
@@ -2729,6 +3066,7 @@ class _TaskList extends StatelessWidget {
     }
 
     return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(18, 4, 18, 28),
       cacheExtent: 420,
       addAutomaticKeepAlives: false,
@@ -3119,16 +3457,11 @@ class _TaskCardState extends State<_TaskCard> {
           !kCompletedTaskStatuses.contains(status)) ...[
         const SizedBox(height: 10),
         _IndentReviewApproveLaunchCard(
-          indentId: indentProofIndentId(task)?.trim() ??
-              task['indent_id']?.toString().trim() ??
-              '',
-          materialLabel: indentTaskMaterialLabel(task),
-          actionLabel: () {
-            final label = (task['action_label'] ?? task['label'] ?? '')
-                .toString()
-                .trim();
-            return label.isEmpty ? 'Review indent' : label;
-          }(),
+          actionLabel: (indentApproveStageLabel(task) ?? '')
+                      .toLowerCase() ==
+                  'unapproved'
+              ? 'Review & approve'
+              : 'Check & approve',
           onOpen: () => openIndentViewOpenFromTask(context, task),
         ),
       ] else if (widget.showWorkflowActions &&
@@ -3181,9 +3514,21 @@ class _TaskCardState extends State<_TaskCard> {
     ];
 
     final materialLabel = indentTaskMaterialLabel(task);
+    final indentApprove =
+        !clearPayment && !_isWorkflowTask && isIndentReviewApproveTask(task);
+    final indentIdText = indentApprove
+        ? (indentProofIndentId(task)?.trim() ??
+            task['indent_id']?.toString().trim() ??
+            '')
+        : '';
+    final cardTitle = indentApprove
+        ? indentApproveCardTitle(task, indentIdText, fallback: title)
+        : title;
+    final cardSubtitle = indentApprove ? indentApproveStageLabel(task) : null;
 
     return ModernTaskCard(
-      title: title,
+      title: cardTitle,
+      subtitle: cardSubtitle == null ? null : 'Indent Stage: $cardSubtitle',
       projectName: clearPayment ? null : projectName,
       materialLabel: clearPayment ? null : materialLabel,
       assigneeName: clearPayment ? null : assignedToName,
@@ -3593,6 +3938,24 @@ class _TaskCardState extends State<_TaskCard> {
 
     setState(() => _isUpdatingStatus = true);
     try {
+      if (_task['is_team_task'] == true && !_isWorkflowTask) {
+        // Junior's task: the team endpoint checks the downward chain.
+        await MobileTeamTasksService()
+            .updateOrCompleteTask(taskId: taskId, status: newStatus);
+        if (!mounted) return;
+        setState(() {
+          _task = Map<String, dynamic>.from(_task)..['status'] = newStatus;
+          _statusExpanded = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Status updated'),
+            backgroundColor: Colors.green,
+          ),
+        );
+        await widget.onWorkflowActionCompleted();
+        return;
+      }
       final prefs = await SharedPreferences.getInstance();
       final apiToken = prefs.getString('api_token');
       if (apiToken == null) {
@@ -4802,83 +5165,35 @@ class _IndentProofReviewLaunchCard extends StatelessWidget {
   }
 }
 
+/// Full-width purple action button for indent review / approval tasks. The
+/// indent id, stage and material are already shown on the task card itself.
 class _IndentReviewApproveLaunchCard extends StatelessWidget {
-  final String indentId;
   final String actionLabel;
-  final String? materialLabel;
   final Future<void> Function() onOpen;
 
   const _IndentReviewApproveLaunchCard({
-    required this.indentId,
     required this.onOpen,
-    this.actionLabel = 'Review indent',
-    this.materialLabel,
+    this.actionLabel = 'Review & approve',
   });
 
   @override
   Widget build(BuildContext context) {
-    final material = (materialLabel ?? '').trim();
-    return Container(
+    return SizedBox(
       width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: _premiumSurface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppTheme.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Review and approve the indent',
-            style: TextStyle(
-              color: _premiumInk,
-              fontSize: 14,
-              fontWeight: FontWeight.w800,
-            ),
+      child: ElevatedButton.icon(
+        onPressed: onOpen,
+        icon: const Icon(Icons.assignment_turned_in_outlined, size: 18),
+        label: Text(actionLabel),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: kTaskPurple,
+          foregroundColor: Colors.white,
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          textStyle: const TextStyle(fontWeight: FontWeight.w700),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
           ),
-          if (material.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Material: $material',
-              style: TextStyle(
-                color: _premiumInk,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
-                height: 1.3,
-              ),
-            ),
-          ],
-          const SizedBox(height: 4),
-          Text(
-            indentId.isEmpty
-                ? 'Open View Open indents to review and approve this indent.'
-                : 'Open View Open for indent #$indentId to review and approve.',
-            style: TextStyle(
-              color: _premiumMuted,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              height: 1.35,
-            ),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: onOpen,
-              icon: const Icon(Icons.assignment_turned_in_outlined, size: 18),
-              label: Text(actionLabel),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primaryColorConst,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

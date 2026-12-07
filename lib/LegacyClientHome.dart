@@ -351,7 +351,14 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
 
     // Only process updates if data is loaded (not null)
     if (nextUpdates != null && nextUpdates is List && nextUpdates.isNotEmpty) {
-      nextUpdateDate = nextUpdates[0]['date']?.toString() ?? nextUpdateDate;
+      final first = nextUpdates[0];
+      final dateOnly = first is Map
+          ? (first['date']?.toString() ?? nextUpdateDate)
+          : nextUpdateDate;
+      final timeOnly =
+          first is Map ? dprUploadTimeLabel(first['updated_at']) : null;
+      nextUpdateDate =
+          (timeOnly == null || timeOnly.isEmpty) ? dateOnly : '$dateOnly, $timeOnly';
       for (final update in nextUpdates) {
         final title = update['update_title']?.toString();
         if (title == null || title.isEmpty) continue;

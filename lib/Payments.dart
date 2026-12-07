@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'UploadPaymentProofScreen.dart';
 import 'app_theme.dart';
 import 'models/payment_proof_item.dart';
+import 'payment_stages.dart';
 import 'services/client_portal_service.dart';
 import 'services/data_provider.dart';
 import 'services/legacy_api_auth.dart';
@@ -408,8 +409,12 @@ bool isPaymentStatusPaid(String status) {
 }
 
 bool isPaymentStatusScheduled(String status) {
-  final normalized = status.toLowerCase().trim();
-  return normalized == 'not due' || normalized == 'wip';
+  final normalized = status.toLowerCase().trim().replaceAll('_', ' ');
+  return normalized == 'not due' ||
+      normalized == 'wip' ||
+      normalized == 'schedule' ||
+      normalized == 'scheduled' ||
+      normalized == 'not raised';
 }
 
 bool isPaymentStatusInReview(String status) {
@@ -487,6 +492,80 @@ String displayedPaymentStatus({
     return 'in review';
   }
   return paidStatus;
+}
+
+const _subStageNameSep = ' \u2014 ';
+
+/// For Sales SOP projects: the tender milestone list is the staged-bill
+/// list, in order, without a second table. An existing row that already
+/// represents a stage is reused (no duplicate). Unraised stages are added
+/// as Schedule and keep their amount. Sub-stage bill rows are folded into
+/// their parent stage. Non-SOP projects pass an empty [stages] list and
+/// are left unchanged.
+List<PaymentItem> mergePaymentItemsWithStages(
+  List<PaymentItem> existing,
+  List<PaymentStage> stages,
+) {
+  if (stages.isEmpty) return List<PaymentItem>.of(existing);
+
+  final queues = <String, List<PaymentItem>>{};
+  for (final item in existing) {
+    queues.putIfAbsent(_paymentMatchKey(item.name), () => []).add(item);
+  }
+
+  void consumeSubStages(String stageName) {
+    final prefixes = <String>[
+      '${stageName.trim()}$_subStageNameSep',
+      '${stageName.trim()} - ',
+    ];
+    for (final key in List<String>.from(queues.keys)) {
+      queues[key]!.removeWhere(
+        (item) => prefixes.any((prefix) => item.name.startsWith(prefix)),
+      );
+      if (queues[key]!.isEmpty) queues.remove(key);
+    }
+  }
+
+  final out = <PaymentItem>[];
+  for (final stage in stages) {
+    final key = _paymentMatchKey(stage.name);
+    final queue = queues[key];
+    PaymentItem? matched;
+    if (queue != null && queue.isNotEmpty) {
+      matched = queue.removeAt(0);
+      if (queue.isEmpty) queues.remove(key);
+    }
+    consumeSubStages(stage.name);
+    final stagePct =
+        double.tryParse(stage.percentage.replaceAll('%', '').trim()) ?? 0;
+    if (matched != null) {
+      out.add(PaymentItem(
+        name: matched.name,
+        percentage: matched.percentage != 0 ? matched.percentage : stagePct,
+        status: stage.status,
+        isTender: matched.isTender,
+        note: matched.note,
+        startDate: matched.startDate,
+        endDate: matched.endDate,
+        markedAsDueOn: matched.markedAsDueOn,
+        markedAsPaidOn: matched.markedAsPaidOn,
+        amountOverride: stage.amount > 0 ? stage.amount : matched.amountOverride,
+        taskId: matched.taskId,
+      ));
+    } else {
+      out.add(PaymentItem(
+        name: stage.name,
+        percentage: stagePct,
+        status: stage.status,
+        isTender: true,
+        amountOverride: stage.amount > 0 ? stage.amount : null,
+      ));
+    }
+  }
+  for (final leftover in queues.values) {
+    out.addAll(leftover);
+  }
+  return out;
 }
 
 String? _paymentTaskId(Map item) {
@@ -684,6 +763,9 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
   PaymentSummary nonTenderSummary = PaymentSummary.empty();
   List<PaymentItem> tenderItems = [];
   List<PaymentItem> nonTenderItems = [];
+  // Payment schedule: every staged bill with Paid / In review / Pending /
+  // Not raised. Filled only for newer projects; empty keeps the old screen.
+  List<PaymentStage> _milestoneStages = [];
 
   final currencyFormatter = NumberFormat.currency(locale: 'en_IN', symbol: '₹ ', decimalDigits: 0);
 
@@ -717,8 +799,25 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
     super.dispose();
   }
 
+  Future<void> _loadMilestoneStages() async {
+    try {
+      final projectId = await _ensureProjectId();
+      if (projectId == null) return;
+      final url =
+          'https://office1.buildahome.in/API/get_payment_stages?project_id=$projectId${await legacyApiTokenQuery()}';
+      final response = await http.get(Uri.parse(url)).timeout(_requestTimeout);
+      if (response.statusCode != 200) return;
+      final result = parsePaymentStagesResponse(jsonDecode(response.body));
+      _safeSetState(() => _milestoneStages = result.stages);
+    } catch (e) {
+      // Older server, no access, or offline: the screen works without it.
+      print('[Payments] Payment schedule unavailable: $e');
+    }
+  }
+
   Future<void> _loadData({bool showLoader = true}) async {
     final int requestId = ++_loadRequestId;
+    unawaited(_loadMilestoneStages());
 
     if (showLoader) {
       _safeSetState(() {
@@ -877,7 +976,6 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
     if (_shouldIgnoreLoad(requestId)) return;
 
     _safeSetState(() {
-      _showScheduledStages = _paymentDisplayFlag(summary, 'show_scheduled_stages');
       tenderSummary = PaymentSummary(
         value: (summary['value'] ?? '0').toString(),
         totalPaid: (summary['total_paid'] ?? '0').toString(),
@@ -1100,6 +1198,7 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
     List<PaymentItem> items,
     PaymentSummary summary,
   ) {
+    final scheduledItems = items.where((item) => item.isScheduled).toList();
     final sections = <_NtPaymentSection>[
       _NtPaymentSection(
         title: 'Pending',
@@ -1107,6 +1206,13 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
         items: items.where((item) => item.isPending).toList(),
         accent: Colors.red[700]!,
       ),
+      if (scheduledItems.isNotEmpty)
+        _NtPaymentSection(
+          title: 'Scheduled',
+          emptyHint: 'No scheduled Upgrades and Additions Cost items',
+          items: scheduledItems,
+          accent: Colors.amber[800]!,
+        ),
       _NtPaymentSection(
         title: 'Paid',
         emptyHint: 'No paid Upgrades and Additions Cost items',
@@ -1799,8 +1905,11 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
       );
     }
     if (isPaymentStatusScheduled(status)) {
+      final normalized = status.toLowerCase().trim().replaceAll('_', ' ');
+      final fromStage =
+          normalized == 'schedule' || normalized == 'not raised';
       return _StatusStyle(
-        label: 'Scheduled',
+        label: fromStage ? 'Schedule' : 'Scheduled',
         background: Colors.amber.withOpacity(0.2),
         foreground: Colors.amber[800]!,
       );
@@ -1927,19 +2036,16 @@ class _PaymentsDashboardState extends State<PaymentsDashboard> {
     );
   }
 
-  List<PaymentItem> get _currentItems => selectedCategory == PaymentCategory.tender ? tenderItems : nonTenderItems;
+  List<PaymentItem> get _currentItems => selectedCategory == PaymentCategory.tender
+      ? mergePaymentItemsWithStages(tenderItems, _milestoneStages)
+      : nonTenderItems;
 
   PaymentSummary get _currentSummary => selectedCategory == PaymentCategory.tender ? tenderSummary : nonTenderSummary;
 
   bool get _isSearching => _searchQuery.trim().isNotEmpty;
 
-  /// Server flag display_flags.show_scheduled_stages (default on).
-  bool _showScheduledStages = true;
-
-  List<PaymentItem> get _visibleItems {
-    if (_showScheduledStages) return List.of(_currentItems);
-    return _currentItems.where((item) => !item.isScheduled).toList();
-  }
+  /// Every schedule stage, including ones not yet due, with its percentage.
+  List<PaymentItem> get _visibleItems => List.of(_currentItems);
 
   List<PaymentItem> get _filteredItems {
     if (!_isSearching) return _visibleItems;

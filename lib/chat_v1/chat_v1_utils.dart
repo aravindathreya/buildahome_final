@@ -194,13 +194,15 @@ class ChatV1Utils {
     if (d.inMinutes < 60) return '${d.inMinutes}m';
     if (d.inHours < 24) return '${d.inHours}h';
     if (d.inDays < 7) return '${d.inDays}d';
-    return '${dt.day}/${dt.month}';
+    final local = dt.toLocal();
+    return '${local.day}/${local.month}';
   }
 
   static String clock(DateTime dt) {
-    final h = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-    final m = dt.minute.toString().padLeft(2, '0');
-    return '$h:$m ${dt.hour >= 12 ? 'PM' : 'AM'}';
+    final local = dt.toLocal();
+    final h = local.hour % 12 == 0 ? 12 : local.hour % 12;
+    final m = local.minute.toString().padLeft(2, '0');
+    return '$h:$m ${local.hour >= 12 ? 'PM' : 'AM'}';
   }
 
   static const _monthsShort = [
@@ -233,11 +235,12 @@ class ChatV1Utils {
     return '${dateLabel(local)} ${clock(local)}';
   }
 
-  static DateTime? parseDate(dynamic value) {
-    if (value == null) return null;
-    if (value is DateTime) return value;
-    return DateTime.tryParse(value.toString());
-  }
+  /// Parse a chat timestamp from the API or a socket event.
+  ///
+  /// `/api/v1/chat` stores `created_at` in UTC and usually emits a trailing
+  /// `Z`. Naive values (no `Z` or offset) are also treated as UTC so a missing
+  /// designator cannot be shown as if it were already local time.
+  static DateTime? parseDate(dynamic value) => parseChatDateTime(value);
 
   /// Indian-style amount: ₹1,25,000
   static String formatInr(num amount) {
@@ -359,6 +362,7 @@ class ChatV1Utils {
       'Nov',
       'Dec'
     ];
-    return '${dt.day} ${months[dt.month - 1]} ${dt.year}, ${clock(dt)}';
+    final local = dt.toLocal();
+    return '${local.day} ${months[local.month - 1]} ${local.year}, ${clock(local)}';
   }
 }

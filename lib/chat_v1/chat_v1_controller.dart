@@ -12,6 +12,7 @@ import 'chat_v1_api.dart';
 import 'chat_v1_doc_client_notice.dart';
 import 'chat_v1_mapper.dart';
 import 'chat_v1_models.dart';
+import 'chat_v1_project_summaries.dart';
 import 'chat_v1_socket.dart';
 import 'chat_v1_theme.dart';
 import 'chat_v1_utils.dart';
@@ -528,7 +529,6 @@ class ChatV1Controller extends ChangeNotifier {
       print('[ChatV1] Loading project chat for sales_sop_id=$sopId');
 
       final softErrors = <String>[];
-      final runIds = DataProvider().knownWorkflowRunIds;
 
       Future<List<Map<String, dynamic>>> safeList(
         String label,
@@ -601,10 +601,7 @@ class ChatV1Controller extends ChangeNotifier {
         ),
         safeList(
           'workflows',
-          () => _api.listWorkflowConversations(
-            sopId,
-            workflowRunIds: runIds,
-          ),
+          () => _api.listWorkflowConversations(sopId),
           optional: true,
         ),
         safeList(
@@ -1521,26 +1518,31 @@ class ChatV1Controller extends ChangeNotifier {
 
   void markConversationSeen(String conversationId) {
     var changed = false;
+    var clearedProjectUnread = 0;
     taskConversations = taskConversations.map((t) {
       final id = t.conversationId ?? t.id;
       if (id != conversationId || (t.unread == 0 && t.mentions == 0)) return t;
       changed = true;
+      clearedProjectUnread += t.unread;
       return t.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     workflowConversations = workflowConversations.map((t) {
       final id = t.conversationId ?? t.id;
       if (id != conversationId || (t.unread == 0 && t.mentions == 0)) return t;
       changed = true;
+      clearedProjectUnread += t.unread;
       return t.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     channels = channels.map((c) {
       if (c.id != conversationId || (c.unread == 0 && c.mentions == 0)) return c;
       changed = true;
+      clearedProjectUnread += c.unread;
       return c.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     customGroups = customGroups.map((c) {
       if (c.id != conversationId || (c.unread == 0 && c.mentions == 0)) return c;
       changed = true;
+      clearedProjectUnread += c.unread;
       return c.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     dms = dms.map((c) {
@@ -1548,6 +1550,12 @@ class ChatV1Controller extends ChangeNotifier {
       changed = true;
       return c.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
+    if (clearedProjectUnread > 0) {
+      ChatProjectSummaryStore.instance.recordRead(
+        salesSopId,
+        clearedProjectUnread,
+      );
+    }
     if (changed) notifyListeners();
   }
 }

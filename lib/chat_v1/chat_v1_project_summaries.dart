@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../services/data_provider.dart';
 import 'chat_v1_api.dart';
 import 'chat_v1_mapper.dart';
+import 'chat_v1_utils.dart';
 
 /// Chat state for one project row: unread total, latest message, and the
 /// conversation to land in when the row is tapped.
@@ -71,8 +72,8 @@ class ChatProjectSummary {
       salesSopId: salesSopId,
       unread: int.tryParse(raw['unread_count']?.toString() ?? '') ?? 0,
       lastMessage: last,
-      lastActivity: DateTime.tryParse(
-        (raw['last_message_at'] ?? last?['created_at'] ?? '').toString(),
+      lastActivity: ChatV1Utils.parseDate(
+        raw['last_message_at'] ?? last?['created_at'],
       ),
       conversation: openId == null
           ? const {}
@@ -192,6 +193,31 @@ class ChatProjectSummaryStore {
       }
     }
     return best;
+  }
+
+  void recordRead(String? salesSopId, int count) {
+    final sop = (salesSopId ?? '').trim();
+    if (sop.isEmpty || count <= 0) return;
+    final map = byKey.value;
+    final existing = map[sop];
+    if (existing == null || existing.unread <= 0) {
+      totalUnread.value = (totalUnread.value - count).clamp(0, 1 << 30);
+      return;
+    }
+    final delta = count.clamp(0, existing.unread);
+    final updated = ChatProjectSummary(
+      projectId: existing.projectId,
+      salesSopId: existing.salesSopId,
+      unread: existing.unread - delta,
+      lastMessage: existing.lastMessage,
+      lastActivity: existing.lastActivity,
+      conversation: existing.conversation,
+    );
+    final next = Map<String, ChatProjectSummary>.from(map);
+    next[existing.projectId] = updated;
+    if (existing.salesSopId != null) next[existing.salesSopId!] = updated;
+    byKey.value = next;
+    totalUnread.value = (totalUnread.value - delta).clamp(0, 1 << 30);
   }
 
   void clear() {

@@ -21,6 +21,7 @@ import 'notifcations.dart';
 import 'project_picker.dart';
 import 'ProfileScreen.dart';
 import 'user_picker.dart';
+import 'services/erp_time.dart';
 import 'services/app_logout.dart';
 import 'services/data_provider.dart';
 import 'services/notification_service.dart';
@@ -2907,8 +2908,8 @@ class AdminHomeState extends State<AdminHome> with WidgetsBindingObserver {
     String? dateLabel;
     if (createdAt.isNotEmpty) {
       try {
-        dateLabel =
-            DateFormat('dd MMM yyyy, hh:mm a').format(DateTime.parse(createdAt));
+        // ERP created_at is UTC with no zone; show it in IST.
+        dateLabel = formatErpUtcAsIst(createdAt);
       } catch (_) {
         dateLabel = createdAt;
       }

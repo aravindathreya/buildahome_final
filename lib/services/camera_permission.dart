@@ -2,53 +2,94 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../app_theme.dart';
 import 'location_service.dart';
 import 'permission_disclosure.dart';
 
+const MethodChannel _cameraSettingsChannel =
+    MethodChannel('buildahome/notification_settings');
+
 /// Asks for camera access before the camera is opened.
 ///
-/// Shows the system permission prompt when the OS can still show it. If access
-/// is denied, restricted, or permanently denied, explains why and opens the
-/// app's Settings page on Android and iOS.
+/// On Android, tapping "Allow" on the disclosure popup opens the app's
+/// system Settings page directly (matching the Profile permission buttons)
+/// and waits for the user to return. On iOS, requests once first when
+/// undetermined so iOS exposes the Camera/Microphone toggles in Settings.
 Future<bool> ensureCameraPermission(
   BuildContext context, {
   bool includeMicrophone = false,
 }) async {
   if (!Platform.isAndroid && !Platform.isIOS) return true;
+  if (await _hasRequiredAccess(includeMicrophone: includeMicrophone)) {
+    return true;
+  }
 
-  var cameraAllowed = false;
-  var microphoneAllowed = !includeMicrophone;
   var acceptedDisclosure = false;
   try {
     final needsPrompt = await _willShowSystemPrompt(Permission.camera) ||
         (includeMicrophone &&
             await _willShowSystemPrompt(Permission.microphone));
+    print(
+      '[CameraPermission] needsPrompt=$needsPrompt includeMicrophone=$includeMicrophone',
+    );
     if (needsPrompt) {
       if (!context.mounted) return false;
+      final settingsDone = Completer<void>();
+      var startedFromCallback = false;
       acceptedDisclosure = await showPermissionDisclosure(
         includeMicrophone
             ? PermissionDisclosure.cameraAndMicrophone
             : PermissionDisclosure.camera,
         context: context,
+        onAccepted: Platform.isAndroid
+            ? () async {
+                startedFromCallback = true;
+                try {
+                  await _openSettingsAndWaitForReturn();
+                } finally {
+                  if (!settingsDone.isCompleted) settingsDone.complete();
+                }
+              }
+            : null,
       );
+      print('[CameraPermission] acceptedDisclosure=$acceptedDisclosure');
       if (!acceptedDisclosure) return false;
+
+      if (Platform.isAndroid) {
+        if (!startedFromCallback) {
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+        }
+        if (startedFromCallback) {
+          await settingsDone.future;
+        } else {
+          await _openSettingsAndWaitForReturn();
+        }
+        return _hasRequiredAccess(
+          includeMicrophone: includeMicrophone,
+          retryAfterResume: true,
+        );
+      }
+
       // Wait for the disclosure dialog route to finish closing before
-      // triggering the OS permission sheet or opening App Settings.
+      // requesting on iOS.
       await Future<void>.delayed(const Duration(milliseconds: 400));
     }
-    cameraAllowed = await _requestIfNeeded(Permission.camera);
-    if (includeMicrophone) {
-      microphoneAllowed = await _requestIfNeeded(Permission.microphone);
+
+    if (Platform.isIOS) {
+      final cameraAllowed = await _requestIfNeeded(Permission.camera);
+      final microphoneAllowed =
+          includeMicrophone ? await _requestIfNeeded(Permission.microphone) : true;
+      if (cameraAllowed && microphoneAllowed) return true;
     }
-  } catch (_) {}
+  } catch (e) {
+    print('[CameraPermission] error: $e');
+  }
 
-  if (cameraAllowed && microphoneAllowed) return true;
-
-  var cameraMissing = !cameraAllowed;
-  var microphoneMissing = includeMicrophone && !microphoneAllowed;
+  var cameraMissing = true;
+  var microphoneMissing = includeMicrophone;
   try {
     final camStatus = await Permission.camera.status;
     cameraMissing = !_isAllowed(camStatus);
@@ -61,43 +102,88 @@ Future<bool> ensureCameraPermission(
   if (!cameraMissing && !microphoneMissing) return true;
 
   // The user already tapped "Allow" on our Camera access disclosure, yet
-  // permission is still not granted (e.g. permanently denied or OS suppressed
-  // the runtime prompt). Take them straight to the phone's App Settings page.
+  // permission is still not granted. Take them straight to the phone's App
+  // Settings page.
   if (acceptedDisclosure) {
     await Future<void>.delayed(const Duration(milliseconds: 250));
     await _openSettingsAndWaitForReturn();
-    return _hasRequiredAccess(includeMicrophone: includeMicrophone);
+    return _hasRequiredAccess(
+      includeMicrophone: includeMicrophone,
+      retryAfterResume: true,
+    );
   }
 
   if (context is! Element || !context.mounted) return false;
 
+  final promptSettingsDone = Completer<void>();
+  var promptStartedFromCallback = false;
   final openSettings = await _promptToOpenSettings(
     context,
     cameraMissing: cameraMissing,
     microphoneMissing: microphoneMissing,
+    onAccepted: Platform.isAndroid
+        ? () async {
+            promptStartedFromCallback = true;
+            try {
+              await _openSettingsAndWaitForReturn();
+            } finally {
+              if (!promptSettingsDone.isCompleted) {
+                promptSettingsDone.complete();
+              }
+            }
+          }
+        : null,
   );
   if (openSettings != true) return false;
-  // Wait for the alert dialog route to finish closing so Android/iOS does not
+  if (Platform.isAndroid) {
+    if (!promptStartedFromCallback) {
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+    }
+    if (promptStartedFromCallback) {
+      await promptSettingsDone.future;
+    } else {
+      await _openSettingsAndWaitForReturn();
+    }
+    return _hasRequiredAccess(
+      includeMicrophone: includeMicrophone,
+      retryAfterResume: true,
+    );
+  }
+  // Wait for the alert dialog route to finish closing so iOS does not
   // ignore opening Settings.
   await Future<void>.delayed(const Duration(milliseconds: 400));
   await _openSettingsAndWaitForReturn();
-  return _hasRequiredAccess(includeMicrophone: includeMicrophone);
+  return _hasRequiredAccess(
+    includeMicrophone: includeMicrophone,
+    retryAfterResume: true,
+  );
 }
 
-Future<bool> _hasRequiredAccess({required bool includeMicrophone}) async {
-  try {
-    final cameraOk = _isAllowed(await Permission.camera.status);
-    if (!includeMicrophone) return cameraOk;
-    return cameraOk && _isAllowed(await Permission.microphone.status);
-  } catch (_) {
-    return false;
+Future<bool> _hasRequiredAccess({
+  required bool includeMicrophone,
+  bool retryAfterResume = false,
+}) async {
+  Future<bool> checkOnce() async {
+    try {
+      final cameraOk = _isAllowed(await Permission.camera.status);
+      if (!includeMicrophone) return cameraOk;
+      return cameraOk && _isAllowed(await Permission.microphone.status);
+    } catch (_) {
+      return false;
+    }
   }
+
+  if (await checkOnce()) return true;
+  if (!retryAfterResume) return false;
+  await Future<void>.delayed(const Duration(milliseconds: 200));
+  return checkOnce();
 }
 
 /// Settings opens on top of the app. The listener is attached first so the
 /// background transition is not missed, then we wait until the user returns.
 Future<void> _openSettingsAndWaitForReturn() async {
   final completer = Completer<void>();
+  final leftForeground = Completer<bool>();
   var sawBackground = false;
   final observer = _ResumeObserver(
     onChange: (state) {
@@ -106,6 +192,7 @@ Future<void> _openSettingsAndWaitForReturn() async {
           state == AppLifecycleState.paused ||
           state == AppLifecycleState.detached) {
         sawBackground = true;
+        if (!leftForeground.isCompleted) leftForeground.complete(true);
         return;
       }
       if (state == AppLifecycleState.resumed &&
@@ -117,21 +204,59 @@ Future<void> _openSettingsAndWaitForReturn() async {
   );
   WidgetsBinding.instance.addObserver(observer);
   try {
-    // Prefer LocationService.openAppSettings() (Geolocator.openAppSettings /
-    // app-settings: on iOS) which reliably opens App Info > Permissions on
-    // Android and iOS, and fall back to permission_handler's openAppSettings().
-    var opened = false;
-    try {
-      await LocationService.openAppSettings();
-      opened = true;
-    } catch (_) {
-      opened = false;
-    }
-    if (!opened) {
+    var transitioned = false;
+    if (Platform.isAndroid) {
+      var nativeOpened = false;
       try {
-        await openAppSettings();
-      } catch (_) {}
+        nativeOpened =
+            (await _cameraSettingsChannel.invokeMethod<bool>('openAppDetails')) ==
+                true;
+      } catch (e) {
+        print('[CameraPermission] openAppDetails channel error: $e');
+        nativeOpened = false;
+      }
+      print('[CameraPermission] openAppDetails result=$nativeOpened');
+      if (nativeOpened) {
+        transitioned = await leftForeground.future.timeout(
+          const Duration(milliseconds: 700),
+          onTimeout: () => false,
+        );
+      }
+      print('[CameraPermission] after openAppDetails transitioned=$transitioned');
     }
+
+    if (!transitioned) {
+      var bgOpened = false;
+      try {
+        bgOpened = await LocationService.openBackgroundLocationSettings();
+      } catch (e) {
+        print('[CameraPermission] openBackgroundLocationSettings error: $e');
+        bgOpened = false;
+      }
+      print(
+        '[CameraPermission] fallback openBackgroundLocationSettings=$bgOpened',
+      );
+      if (bgOpened) {
+        transitioned = await leftForeground.future.timeout(
+          const Duration(milliseconds: 700),
+          onTimeout: () => false,
+        );
+        print(
+          '[CameraPermission] after openBackgroundLocationSettings transitioned=$transitioned',
+        );
+      }
+    }
+
+    if (!transitioned) {
+      var permOpened = false;
+      try {
+        permOpened = await openAppSettings();
+      } catch (e) {
+        print('[CameraPermission] openAppSettings error: $e');
+      }
+      print('[CameraPermission] fallback openAppSettings=$permOpened');
+    }
+
     await completer.future.timeout(const Duration(seconds: 3), onTimeout: () {});
     if (!completer.isCompleted && sawBackground) {
       await completer.future.timeout(
@@ -178,6 +303,7 @@ Future<bool?> _promptToOpenSettings(
   BuildContext context, {
   required bool cameraMissing,
   required bool microphoneMissing,
+  Future<void> Function()? onAccepted,
 }) {
   final String message;
   if (cameraMissing && microphoneMissing) {
@@ -237,7 +363,20 @@ Future<bool?> _promptToOpenSettings(
             ),
           ),
           ElevatedButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
+            onPressed: () {
+              print(
+                '[CameraPermission] Open Settings tapped hasOnAccepted=${onAccepted != null}',
+              );
+              Navigator.of(dialogContext).pop(true);
+              final openSettings = onAccepted;
+              if (openSettings == null) return;
+              unawaited(
+                Future<void>.delayed(
+                  const Duration(milliseconds: 400),
+                  openSettings,
+                ),
+              );
+            },
             style: ElevatedButton.styleFrom(
               backgroundColor: AppTheme.navy,
               foregroundColor: Colors.white,

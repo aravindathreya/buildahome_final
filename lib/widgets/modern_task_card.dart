@@ -326,6 +326,7 @@ class TaskStatusChipSet extends StatelessWidget {
 
 class ModernTaskCard extends StatelessWidget {
   final String title;
+  final String? subtitle;
   final String? projectName;
   /// Indent material (+ qty/unit) shown on the card front when present.
   final String? materialLabel;
@@ -352,6 +353,7 @@ class ModernTaskCard extends StatelessWidget {
     super.key,
     required this.title,
     required this.status,
+    this.subtitle,
     this.projectName,
     this.materialLabel,
     this.assigneeName,
@@ -375,20 +377,19 @@ class ModernTaskCard extends StatelessWidget {
     final style = taskStatusStyle(status);
     final icon = taskConstructionIcon(accentIndex);
     final iconBackground = accent.withValues(alpha: 0.16);
-    final cardBackground = accent.withValues(alpha: 0.05);
     final hasMeta = (assigneeName != null && assigneeName!.trim().isNotEmpty) ||
         (dateLabel != null && dateLabel!.trim().isNotEmpty);
 
     final card = Container(
       decoration: BoxDecoration(
-        color: tintedBackground ? cardBackground : kTaskCardSurface,
+        color: kTaskCardSurface,
         borderRadius: BorderRadius.circular(16),
-        border: tintedBackground
-            ? null
-            : Border.all(
-                color: isSelected ? const Color(0xFF2563EB) : kTaskBorder,
-                width: isSelected ? 1.5 : 1,
-              ),
+        border: Border.all(
+          color: isSelected
+              ? const Color(0xFF2563EB)
+              : kTaskBorder.withValues(alpha: tintedBackground ? 0.75 : 1),
+          width: isSelected ? 1.5 : 1,
+        ),
         boxShadow: const [
           BoxShadow(
             color: kTaskSoftShadow,
@@ -462,14 +463,32 @@ class ModernTaskCard extends StatelessWidget {
                                                   title,
                                                   style: TextStyle(
                                                     color: AppTheme.darkTextPrimary,
-                                                    fontSize: 12.5,
-                                                    fontWeight: FontWeight.normal,
+                                                    fontSize: 14,
+                                                    fontWeight: FontWeight.w700,
                                                     height: 1.25,
                                                   ),
                                                   maxLines: 2,
                                                   overflow:
                                                       TextOverflow.ellipsis,
                                                 ),
+                                                if (subtitle != null &&
+                                                    subtitle!
+                                                        .trim()
+                                                        .isNotEmpty) ...[
+                                                  const SizedBox(height: 2),
+                                                  Text(
+                                                    subtitle!.trim(),
+                                                    style: const TextStyle(
+                                                      color: kTaskMuted,
+                                                      fontSize: 11.5,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                  ),
+                                                ],
                                                 if (isSelected) ...[
                                                   const SizedBox(height: 4),
                                                   const _SelectedTaskBadge(),
@@ -490,32 +509,61 @@ class ModernTaskCard extends StatelessWidget {
                                           projectName!
                                               .trim()
                                               .isNotEmpty) ...[
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          'Project: $projectName',
-                                          style: const TextStyle(
-                                            color: Color(0xFF2563EB),
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
+                                        const SizedBox(height: 5),
+                                        Row(
+                                          children: [
+                                            const Icon(
+                                              Icons.work_outline_rounded,
+                                              size: 13.5,
+                                              color: Color(0xFF3B82F6),
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Expanded(
+                                              child: Text(
+                                                'Project: $projectName',
+                                                style: const TextStyle(
+                                                  color: Color(0xFF3B82F6),
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ],
                                       if (materialLabel != null &&
                                           materialLabel!
                                               .trim()
                                               .isNotEmpty) ...[
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          'Material: $materialLabel',
-                                          style: const TextStyle(
-                                            color: Color(0xFF0F766E),
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
+                                        const SizedBox(height: 4),
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            const Padding(
+                                              padding: EdgeInsets.only(top: 1.5),
+                                              child: Icon(
+                                                Icons.layers_outlined,
+                                                size: 13.5,
+                                                color: Color(0xFF22C55E),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 5),
+                                            Expanded(
+                                              child: Text(
+                                                'Material: $materialLabel',
+                                                style: const TextStyle(
+                                                  color: Color(0xFF22C55E),
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ],
                                       if (durationLabel != null &&
@@ -538,14 +586,20 @@ class ModernTaskCard extends StatelessWidget {
                                         const SizedBox(height: 6),
                                         LayoutBuilder(
                                           builder: (context, constraints) {
-                                            return Wrap(
-                                              spacing: 10,
-                                              runSpacing: 4,
-                                              children: [
-                                                if (assigneeName != null &&
+                                            final hasAssignee =
+                                                assigneeName != null &&
                                                     assigneeName!
                                                         .trim()
-                                                        .isNotEmpty)
+                                                        .isNotEmpty;
+                                            final hasDate = dateLabel != null &&
+                                                dateLabel!.trim().isNotEmpty;
+                                            return Wrap(
+                                              spacing: 8,
+                                              runSpacing: 4,
+                                              crossAxisAlignment:
+                                                  WrapCrossAlignment.center,
+                                              children: [
+                                                if (hasAssignee)
                                                   _MetaChip(
                                                     icon: Icons
                                                         .person_outline_rounded,
@@ -553,10 +607,20 @@ class ModernTaskCard extends StatelessWidget {
                                                     maxWidth: constraints
                                                         .maxWidth,
                                                   ),
-                                                if (dateLabel != null &&
-                                                    dateLabel!
-                                                        .trim()
-                                                        .isNotEmpty)
+                                                if (hasAssignee && hasDate)
+                                                  Text(
+                                                    '|',
+                                                    style: TextStyle(
+                                                      color: kTaskMuted
+                                                          .withValues(
+                                                        alpha: 0.45,
+                                                      ),
+                                                      fontSize: 11,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                if (hasDate)
                                                   _MetaChip(
                                                     icon: Icons
                                                         .calendar_today_outlined,
