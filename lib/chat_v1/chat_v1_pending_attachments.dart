@@ -60,8 +60,8 @@ class ChatV1PendingAttachment {
 
   String get sizeLabel {
     if (size <= 0) return '';
-    if (size < 1024 * 1024) return '\${(size / 1024).toStringAsFixed(0)} KB';
-    return '\${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(0)} KB';
+    return '${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 }
 
@@ -99,7 +99,7 @@ class ChatV1PendingAttachmentsBar extends StatelessWidget {
             child: Text(
               items.length == 1
                   ? '1 attachment'
-                  : '\${items.length} attachments',
+                  : '${items.length} attachments',
               style: TextStyle(
                 color: ChatV1Theme.textSecondary(context),
                 fontSize: 12,
@@ -223,7 +223,7 @@ class _PendingTile extends StatelessWidget {
                     right: -6,
                     top: -6,
                     child: GestureDetector(
-                      key: ValueKey('chat-pending-remove-\${item.id}'),
+                      key: ValueKey('chat-pending-remove-${item.id}'),
                       onTap: onRemove,
                       child: Container(
                         width: 22,

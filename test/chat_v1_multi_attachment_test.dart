@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -7,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:buildAhome/chat_v1/chat_v1_api.dart';
 import 'package:buildAhome/chat_v1/chat_v1_controller.dart';
 import 'package:buildAhome/chat_v1/chat_v1_models.dart';
@@ -19,14 +19,7 @@ import 'package:buildAhome/chat_v1/widgets/chat_v1_composer.dart';
 import 'chat_v1_socket_recovery_test.dart' show FakeSocket;
 
 /// 1x1 transparent PNG.
-final Uint8List _png = Uint8List.fromList([
-  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, //
-  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, //
-  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, //
-  0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, //
-  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, //
-  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-]);
+final Uint8List _png = Uint8List.fromList([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]);
 
 late Directory _tmp;
 
@@ -236,6 +229,10 @@ Future<void> _openAttachOption(WidgetTester tester, String label) async {
 Finder get _tray => find.byKey(const ValueKey('chat-pending-attachments'));
 
 Future<void> _tapSend(WidgetTester tester) async {
+  // Let snackbars (e.g. 'Too large') disappear so they don't cover Send.
+  ScaffoldMessenger.of(tester.element(find.byType(ChatComposer)))
+      .clearSnackBars();
+  await tester.pumpAndSettle();
   await tester.tap(find.byIcon(Icons.send_rounded));
   await tester.pump();
   await _realIo(tester);
@@ -247,6 +244,7 @@ void main() {
   late _FakeFilePicker files;
 
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
     _tmp = Directory.systemTemp.createTempSync('bil66_');
     images = _FakeImagePicker();
     ImagePickerPlatform.instance = images;

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
@@ -1435,7 +1434,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     final rejected = <String>[];
     final staged = <ChatV1PendingAttachment>[];
     for (final file in files) {
-      var name = file.name;
+      var name = file.name.split(RegExp(r'[/\\\\]')).last;
       if (video && !name.contains('.')) name = '$name.mp4';
       int size = 0;
       try {
@@ -1446,7 +1445,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                   ChatV1PendingKind.video) &&
           size > _maxVideoBytes) {
         rejected.add(
-            '${name} ({(size / (1024 * 1024)).toStringAsFixed(1)} MB)');
+            '${name} (${(size / (1024 * 1024)).toStringAsFixed(1)} MB)');
         continue;
       }
       staged.add(ChatV1PendingAttachment(
@@ -1477,7 +1476,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
               ChatV1PendingKind.video &&
           size > _maxVideoBytes) {
         rejected.add(
-            '${name} ({(size / (1024 * 1024)).toStringAsFixed(1)} MB)');
+            '${name} (${(size / (1024 * 1024)).toStringAsFixed(1)} MB)');
         continue;
       }
       final hasPath = (f.path ?? '').isNotEmpty;
