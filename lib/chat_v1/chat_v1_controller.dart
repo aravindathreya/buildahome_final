@@ -68,11 +68,16 @@ class ChatV1Controller extends ChangeNotifier {
     return role != 'client';
   }
 
+  /// Server grants Super Admin message moderation across project groups.
+  bool get viewerIsSuperAdmin =>
+      (DataProvider().currentRole ?? '').trim().toLowerCase() == 'super admin';
+
   List<ChatV1ChatItem> channels = [];
   List<ChatV1ChatItem> customGroups = [];
   List<ChatV1ChatItem> dms = [];
   List<ChatV1TaskItem> taskConversations = [];
   List<ChatV1TaskItem> docTasks = [];
+  int docUnreadMessageCount = 0;
   Timer? _docTaskRefresh;
   static const String _seenDocsKey = 'chat_v1_seen_created_docs_v1';
   List<ChatV1TaskItem> workflowConversations = [];
@@ -152,8 +157,7 @@ class ChatV1Controller extends ChangeNotifier {
             id: b.attachments[i].id.isNotEmpty
                 ? b.attachments[i].id
                 : (i < a.attachments.length ? a.attachments[i].id : ''),
-            messageId:
-                b.attachments[i].messageId ??
+            messageId: b.attachments[i].messageId ??
                 (i < a.attachments.length ? a.attachments[i].messageId : null),
             fileName: b.attachments[i].fileName.isNotEmpty
                 ? b.attachments[i].fileName
@@ -289,17 +293,14 @@ class ChatV1Controller extends ChangeNotifier {
       id: 'hub_tasks',
       title: 'Project Tasks',
       subtitle: 'Task & workflow discussions',
-      lastMessage: all.isEmpty
-          ? 'No task chats yet'
-          : '${all.length} discussions',
-      lastActivity: all
-              .map((t) => t.lastActivity)
-              .whereType<DateTime>()
-              .fold<DateTime?>(
-                null,
-                (best, dt) => best == null || dt.isAfter(best) ? dt : best,
-              ) ??
-          DateTime.now(),
+      lastMessage:
+          all.isEmpty ? 'No task chats yet' : '${all.length} discussions',
+      lastActivity:
+          all.map((t) => t.lastActivity).whereType<DateTime>().fold<DateTime?>(
+                    null,
+                    (best, dt) => best == null || dt.isAfter(best) ? dt : best,
+                  ) ??
+              DateTime.now(),
       icon: Icons.checklist_rtl_rounded,
       accent: ChatV1Theme.pending,
       unread: all.fold<int>(0, (s, t) => s + t.unread),
@@ -625,10 +626,7 @@ class ChatV1Controller extends ChangeNotifier {
         }(),
         safeList(
           'docs',
-          () async {
-            if (!await _viewerIsClient()) return const <Map<String, dynamic>>[];
-            return _api.listDocs(sopId);
-          },
+          () => _api.listDocs(sopId),
           optional: true,
         ),
       ]);
@@ -679,6 +677,9 @@ class ChatV1Controller extends ChangeNotifier {
   }
 
   void _applyConversations(List<Map<String, dynamic>> conversations) {
+    // Conversation responses contain only channel unread counts. DOC discussion
+    // counts are reapplied after each response from the shared server receipts.
+    docUnreadMessageCount = 0;
     final channelItems = <ChatV1ChatItem>[];
     final customItems = <ChatV1ChatItem>[];
     final seenChannelIds = <String>{};
@@ -697,8 +698,7 @@ class ChatV1Controller extends ChangeNotifier {
       // Web creates these as conversation_type=channel on the sales SOP.
       // Exact known titles still count (older rows stored as groups).
       if (type == 'channel' || ChatV1Utils.isKnownChannelTitle(title)) {
-        final item =
-            ChatV1Mapper.conversationToChatItem(row, forceFixed: true);
+        final item = ChatV1Mapper.conversationToChatItem(row, forceFixed: true);
         if (!seenChannelIds.add(item.id)) continue;
         channelItems.add(item);
       } else if (type == 'group' || contextType == 'sales_sop') {
@@ -753,30 +753,22 @@ class ChatV1Controller extends ChangeNotifier {
     required List<Map<String, dynamic>> directRows,
   }) {
     final dp = DataProvider();
-    taskConversations = tasks
-        .map((row) {
-          final contextId = row['context_id']?.toString();
-          final meta =
-              contextId == null ? null : dp.erpTaskMetaById[contextId];
-          return ChatV1Mapper.conversationToTaskItem(row, meta: meta);
-        })
-        .toList()
-      ..sort((a, b) =>
-          a.title.toLowerCase().compareTo(b.title.toLowerCase()));
-    workflowConversations = workflows
-        .map((row) {
-          final contextId = row['context_id']?.toString();
-          final meta =
-              contextId == null ? null : dp.workflowRunMetaById[contextId];
-          return ChatV1Mapper.conversationToTaskItem(
-            row,
-            meta: meta,
-            isWorkflow: true,
-          );
-        })
-        .toList()
-      ..sort((a, b) =>
-          a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+    taskConversations = tasks.map((row) {
+      final contextId = row['context_id']?.toString();
+      final meta = contextId == null ? null : dp.erpTaskMetaById[contextId];
+      return ChatV1Mapper.conversationToTaskItem(row, meta: meta);
+    }).toList()
+      ..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+    workflowConversations = workflows.map((row) {
+      final contextId = row['context_id']?.toString();
+      final meta = contextId == null ? null : dp.workflowRunMetaById[contextId];
+      return ChatV1Mapper.conversationToTaskItem(
+        row,
+        meta: meta,
+        isWorkflow: true,
+      );
+    }).toList()
+      ..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
     members = memberRows.map(ChatV1Mapper.memberFromJson).toList();
     dms = directRows
         .where((r) => (r['conversation_type'] ?? '') == 'direct')
@@ -800,8 +792,7 @@ class ChatV1Controller extends ChangeNotifier {
   Future<void> _writeSeenDocIds(Set<String> ids) async {
     final prefs = await SharedPreferences.getInstance();
     final list = ids.toList()..sort();
-    final trimmed =
-        list.length > 400 ? list.sublist(list.length - 400) : list;
+    final trimmed = list.length > 400 ? list.sublist(list.length - 400) : list;
     await prefs.setStringList(_seenDocsKey, trimmed);
   }
 
@@ -821,27 +812,30 @@ class ChatV1Controller extends ChangeNotifier {
   }
 
   Future<void> _applyClientDocTasks(List<Map<String, dynamic>> rows) async {
+    final docs = rows.map(ChatV1DocRequest.fromJson).toList();
+    final previousUnreadCount = docUnreadMessageCount;
+    docUnreadMessageCount = docs.fold<int>(
+      0,
+      (sum, doc) => sum + doc.unreadCount,
+    );
+    final unreadDelta = docUnreadMessageCount - previousUnreadCount;
+    if (unreadDelta != 0) {
+      channels = [
+        for (final item in channels)
+          if (_isDocChannel(item))
+            item.copyWith(
+              unread: (item.unread + unreadDelta).clamp(0, 1 << 30).toInt(),
+            )
+          else
+            item,
+      ];
+    }
     if (!await _viewerIsClient()) {
       docTasks = [];
       return;
     }
-    final docs = rows.map(ChatV1DocRequest.fromJson).toList();
     final seen = await _readSeenDocIds();
     docTasks = clientDocCreatedTasks(docs: docs, seenIds: seen);
-    _boostDocChannelUnread(
-      clientDocUnseenCount(docs: docs, seenIds: seen),
-    );
-  }
-
-  void _boostDocChannelUnread(int count) {
-    if (count <= 0) return;
-    channels = [
-      for (final item in channels)
-        if (_isDocChannel(item) && item.unread < count)
-          item.copyWith(unread: count)
-        else
-          item,
-    ];
   }
 
   /// Tags project clients in the DOC channel and gives them a green unread.
@@ -892,44 +886,28 @@ class ChatV1Controller extends ChangeNotifier {
 
   /// Client opened a DOC chat. Clears that task's green count.
   Future<void> markDocsSeen(Iterable<String> docIds) async {
-    if (!await _viewerIsClient()) return;
-    final seen = await _readSeenDocIds();
-    var added = false;
-    for (final id in docIds) {
-      final trimmed = id.trim();
-      if (trimmed.isEmpty) continue;
-      if (seen.add(trimmed)) added = true;
-    }
-    if (added) await _writeSeenDocIds(seen);
-    docTasks = [
-      for (final task in docTasks)
-        if (seen.contains(task.contextId) && task.unread > 0)
-          task.copyWith(unread: 0)
-        else
-          task,
-    ];
-    final unseen = docTasks.fold<int>(0, (sum, task) => sum + task.unread);
-    channels = [
-      for (final item in channels)
-        if (!_isDocChannel(item))
-          item
-        else if (unseen <= 0)
-          item.copyWith(unread: 0, mentionsSeen: true)
-        else
-          item.copyWith(unread: unseen),
-    ];
-    if (unseen <= 0) {
-      final channel = _findLoadedDocChannel();
-      if (channel != null && channel.id.isNotEmpty) {
-        // ignore: unawaited_futures
-        _api.markConversationRead(channel.id);
+    if (await _viewerIsClient()) {
+      final seen = await _readSeenDocIds();
+      var added = false;
+      for (final id in docIds) {
+        final trimmed = id.trim();
+        if (trimmed.isEmpty) continue;
+        if (seen.add(trimmed)) added = true;
       }
+      if (added) await _writeSeenDocIds(seen);
+      docTasks = [
+        for (final task in docTasks)
+          if (seen.contains(task.contextId) && task.unread > 0)
+            task.copyWith(unread: 0)
+          else
+            task,
+      ];
     }
     notifyListeners();
+    unawaited(_refreshClientDocTasks());
   }
 
   Future<void> _refreshClientDocTasks() async {
-    if (!await _viewerIsClient()) return;
     final sopId = salesSopId;
     if (sopId == null || sopId.isEmpty) return;
     try {
@@ -1236,12 +1214,11 @@ class ChatV1Controller extends ChangeNotifier {
       senderName = (message['sender_name'] ?? '').toString();
     }
 
-    final senderId =
-        (message['sender_id'] ??
-                (senderRaw is Map ? senderRaw['id'] : null) ??
-                message['user_id'] ??
-                '')
-            .toString();
+    final senderId = (message['sender_id'] ??
+            (senderRaw is Map ? senderRaw['id'] : null) ??
+            message['user_id'] ??
+            '')
+        .toString();
     final fromMe = senderId.isNotEmpty && senderId == currentUserId;
     final messageId = (message['id'] ?? message['message_id'] ?? '').toString();
 
@@ -1313,7 +1290,8 @@ class ChatV1Controller extends ChangeNotifier {
           openConversationId: openId,
           conversationTitle: _conversationTitle(conversationId),
           messageId: messageId,
-          messageType: (message['type'] ?? message['content_type'] ?? '').toString(),
+          messageType:
+              (message['type'] ?? message['content_type'] ?? '').toString(),
           fromMe: fromMe,
           isGroup: _conversationIsGroup(conversationId),
         ),
@@ -1423,9 +1401,7 @@ class ChatV1Controller extends ChangeNotifier {
       icon: task.isWorkflow
           ? Icons.account_tree_outlined
           : Icons.task_alt_rounded,
-      accent: task.isWorkflow
-          ? const Color(0xFF6366F1)
-          : ChatV1Theme.accent,
+      accent: task.isWorkflow ? const Color(0xFF6366F1) : ChatV1Theme.accent,
       members: members,
       description: task.isWorkflow
           ? 'Workflow discussion for ${task.title}'
@@ -1437,8 +1413,7 @@ class ChatV1Controller extends ChangeNotifier {
       contextType: task.contextType ??
           (task.isWorkflow ? 'workflow_item_run' : 'erp_task'),
       contextId: task.contextId,
-      focusMessageId:
-          task.mentions > 0 ? task.unreadMentionMessageId : null,
+      focusMessageId: task.mentions > 0 ? task.unreadMentionMessageId : null,
     );
   }
 
@@ -1534,19 +1509,22 @@ class ChatV1Controller extends ChangeNotifier {
       return t.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     channels = channels.map((c) {
-      if (c.id != conversationId || (c.unread == 0 && c.mentions == 0)) return c;
+      if (c.id != conversationId || (c.unread == 0 && c.mentions == 0))
+        return c;
       changed = true;
       clearedProjectUnread += c.unread;
       return c.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     customGroups = customGroups.map((c) {
-      if (c.id != conversationId || (c.unread == 0 && c.mentions == 0)) return c;
+      if (c.id != conversationId || (c.unread == 0 && c.mentions == 0))
+        return c;
       changed = true;
       clearedProjectUnread += c.unread;
       return c.copyWith(unread: 0, mentionsSeen: true);
     }).toList();
     dms = dms.map((c) {
-      if (c.id != conversationId || (c.unread == 0 && c.mentions == 0)) return c;
+      if (c.id != conversationId || (c.unread == 0 && c.mentions == 0))
+        return c;
       changed = true;
       return c.copyWith(unread: 0, mentionsSeen: true);
     }).toList();

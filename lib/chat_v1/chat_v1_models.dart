@@ -6,7 +6,6 @@ enum ChatV1Filter { all, groups, tasks, unread }
 
 enum ChatV1OpensAs { conversation, taskList, docList }
 
-
 enum ChatV1MsgType {
   text,
   image,
@@ -296,6 +295,35 @@ class ChatV1Message {
       readSummary: readSummary ?? this.readSummary,
     );
   }
+}
+
+/// Add one reader to a sender's already-loaded message receipt.
+/// Returns null for a message that does not belong to this sender or a reader
+/// already present in its receipt list.
+ChatV1Message? applyChatV1ReadReceipt(
+  ChatV1Message message, {
+  required String readerId,
+  String? readAt,
+}) {
+  final uid = readerId.trim();
+  if (!message.isMine || uid.isEmpty) return null;
+  final current = message.readSummary;
+  if (current.reads.any((row) => (row['user_id'] ?? '').toString() == uid)) {
+    return null;
+  }
+  final reads = [
+    ...current.reads,
+    {
+      'user_id': uid,
+      if (readAt != null && readAt.isNotEmpty) 'read_at': readAt
+    },
+  ];
+  final nextCount = current.readCount + 1;
+  final count = reads.length > nextCount ? reads.length : nextCount;
+  return message.copyWith(
+    read: true,
+    readSummary: ChatV1ReadSummary(readCount: count, reads: reads),
+  );
 }
 
 class ChatV1Attachment {
@@ -626,6 +654,7 @@ class ChatV1DocRequest {
   final DateTime updatedAt;
   final ChatV1DocStatus status;
   final bool unread;
+  final int unreadCount;
   final bool canApprove;
   final int messageCount;
   final List<ChatV1DocMessage> messages;
@@ -647,6 +676,7 @@ class ChatV1DocRequest {
     this.pdfUrl,
     this.status = ChatV1DocStatus.pending,
     this.unread = false,
+    this.unreadCount = 0,
     this.canApprove = false,
     this.messageCount = 0,
     this.messages = const [],
@@ -678,6 +708,7 @@ class ChatV1DocRequest {
     bool? unread,
     bool? canApprove,
     int? messageCount,
+    int? unreadCount,
     List<ChatV1DocMessage>? messages,
     bool? causesDelay,
     String? delayActivityId,
@@ -697,6 +728,7 @@ class ChatV1DocRequest {
       updatedAt: updatedAt ?? this.updatedAt,
       status: status ?? this.status,
       unread: unread ?? this.unread,
+      unreadCount: unreadCount ?? this.unreadCount,
       canApprove: canApprove ?? this.canApprove,
       messageCount: messageCount ?? this.messageCount,
       messages: messages ?? this.messages,
@@ -755,8 +787,8 @@ class ChatV1DocRequest {
     final delayMeta = raw['delay_meta'] is Map
         ? Map<String, dynamic>.from(raw['delay_meta'] as Map)
         : <String, dynamic>{};
-    final causesDelay = raw['causes_delay'] == true ||
-        delayMeta['causes_delay'] == true;
+    final causesDelay =
+        raw['causes_delay'] == true || delayMeta['causes_delay'] == true;
     int? delayDays;
     final delayDaysRaw = raw['delay_days'] ?? delayMeta['delay_days'];
     if (delayDaysRaw is num) {
@@ -781,22 +813,21 @@ class ChatV1DocRequest {
           DateTime.now(),
       status: status,
       unread: raw['unread'] == true,
+      unreadCount: int.tryParse((raw['unread_count'] ?? '0').toString()) ?? 0,
       canApprove: raw['can_approve'] == true,
       messageCount: messageCount,
       messages: msgs,
       causesDelay: causesDelay,
-      delayActivityId: (raw['delay_activity_id'] ??
-              delayMeta['delay_activity_id'])
-          ?.toString(),
-      delayActivityLabel: (raw['delay_activity_label'] ??
-              delayMeta['delay_activity_label'])
-          ?.toString(),
+      delayActivityId:
+          (raw['delay_activity_id'] ?? delayMeta['delay_activity_id'])
+              ?.toString(),
+      delayActivityLabel:
+          (raw['delay_activity_label'] ?? delayMeta['delay_activity_label'])
+              ?.toString(),
       delayDays: delayDays,
     );
   }
 }
-
-
 
 /// Same UTC-naive rule as [ChatV1Utils.parseDate], kept here to avoid a
 /// circular import with chat_v1_utils.dart.
@@ -805,7 +836,9 @@ DateTime? parseChatDateTime(dynamic value) {
   if (value is DateTime) return value;
   var raw = value.toString().trim();
   if (raw.isEmpty || raw.toLowerCase() == 'null') return null;
-  if (raw.endsWith('Z') || raw.endsWith('z') || RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(raw)) {
+  if (raw.endsWith('Z') ||
+      raw.endsWith('z') ||
+      RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(raw)) {
     return DateTime.tryParse(raw);
   }
   if (raw.contains(' ') && !raw.contains('T')) {

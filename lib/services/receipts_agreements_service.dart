@@ -168,7 +168,8 @@ ReceiptsAgreementsResult parseReceiptsAgreementsPayload(
           if (doc != null) docs.add(doc);
         }
       }
-      groups.add(ReceiptsAgreementsGroup(id: id, label: label, documents: docs));
+      groups
+          .add(ReceiptsAgreementsGroup(id: id, label: label, documents: docs));
     }
   }
   return ReceiptsAgreementsResult(
@@ -196,9 +197,12 @@ WorkflowDocumentUpload? _documentFromJson(
     url: url,
     contentType: map['content_type']?.toString(),
     isLatest: true,
-    uploadedAt: uploadedIso.isNotEmpty
-        ? uploadedIso
-        : (uploadedRaw.isNotEmpty ? uploadedRaw : null),
+    uploadedAt:
+        (map['uploaded_at_display']?.toString().trim().isNotEmpty == true)
+            ? map['uploaded_at_display'].toString().trim()
+            : (uploadedIso.isNotEmpty
+                ? uploadedIso
+                : (uploadedRaw.isNotEmpty ? uploadedRaw : null)),
     uploadedBy: map['uploaded_by']?.toString(),
     status: 'uploaded',
     sectionId: groupId,

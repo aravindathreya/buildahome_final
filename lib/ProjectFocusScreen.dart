@@ -287,6 +287,7 @@ class ProjectFocusScreenState extends State<ProjectFocusScreen>
       context,
       MaterialPageRoute(
         builder: (_) => MyTasksScreen(
+          title: 'All Tasks',
           tasks: [task],
           focusTaskId: focusId,
         ),

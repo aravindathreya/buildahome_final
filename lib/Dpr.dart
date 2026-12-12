@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'AddDailyUpdate.dart';
 import 'FullScreenImage.dart' as gallery_viewer;
 import 'app_theme.dart';
+import 'services/erp_time.dart';
 import 'services/rbac_service.dart';
 import 'widgets/themed_scaffold.dart';
 import 'widgets/skeleton_loader.dart';
@@ -18,17 +19,15 @@ import 'widgets/skeleton_loader.dart';
 /// Matches the strings stored on the user (`Project Coordinator`,
 /// `Assistant project coordinator`) and the aliases used in the app
 /// (`PC`, `APC`, `APCC`, `Project Co-ordinator`).
-/// Office `updated_at` is a wall clock with no zone, e.g. `2026-12-05T06:51:45`.
-/// Show that clock as stored. Adding 5 hours makes the upload time look later.
+/// Office `updated_at` is UTC with no zone. Show it in IST (+5:30).
 String? dprUploadTimeLabel(dynamic raw) {
   final text = raw?.toString().trim() ?? '';
-  final match = RegExp(r'[T\s](\d{1,2}):(\d{2})').firstMatch(text);
-  if (match == null) return null;
-  final hour = int.tryParse(match.group(1)!);
-  final minute = int.tryParse(match.group(2)!);
-  if (hour == null || minute == null || hour > 23 || minute > 59) return null;
+  if (text.isEmpty) return null;
+  final ist = erpUtcToIstDateTime(text);
+  if (ist == null) return null;
+  final hour = ist.hour;
   final h12 = hour % 12 == 0 ? 12 : hour % 12;
-  final min = minute.toString().padLeft(2, '0');
+  final min = ist.minute.toString().padLeft(2, '0');
   return '$h12:$min ${hour >= 12 ? 'PM' : 'AM'}';
 }
 

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
@@ -26,6 +28,7 @@ import '../chat_v1_utils.dart';
 import '../../services/push/chat_push_inbox.dart';
 import '../widgets/chat_v1_common.dart';
 import '../widgets/chat_v1_composer.dart';
+import '../chat_v1_pending_attachments.dart';
 import '../widgets/chat_v1_message_bubble.dart';
 import 'chat_v1_group_info_screen.dart';
 import 'chat_v1_task_details_sheet.dart';
@@ -86,6 +89,16 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
   bool _loading = true;
   bool _loadingOlder = false;
   bool _sending = false;
+
+  /// Files staged above the composer (multi-select gallery / videos /
+  /// documents). Sent together as attachments of ONE message, like web chat.
+  final List<ChatV1PendingAttachment> _pendingAttachments = [];
+  int _pendingSeq = 0;
+
+  /// Set when the message was created but linking its attachments failed, so
+  /// pressing Send again re-links instead of posting a duplicate message.
+  String? _pendingLinkMessageId;
+  String? _pendingLinkBody;
   bool _showJump = false;
   String? _error;
   String? _replyToId;
@@ -240,14 +253,20 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       if (isVideo && await file.length() > _maxVideoBytes) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Video is too large. Maximum is 100 MB.')),
+          const SnackBar(
+              content: Text('Video is too large. Maximum is 100 MB.')),
         );
         continue;
       }
-      final bytes = await file.readAsBytes();
       var name = file.name;
       if (isVideo && !name.contains('.')) name = '$name.mp4';
       if (!mounted) return;
+      if (_pendingAttachments.isNotEmpty) {
+        // Keep already staged files: add the recovered capture to them.
+        await _stageXFiles([file], video: isVideo);
+        continue;
+      }
+      final bytes = await file.readAsBytes();
       await _send(fileBytes: bytes, fileName: name);
     }
   }
@@ -622,8 +641,11 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
 
   Future<void> _bindSocket() async {
     _socket.on('message_created', _onMessageCreated);
+    _socket.on('message_read', _onMessageRead);
+    _socket.on('conversation_read', _onConversationRead);
     _socket.on('mention_received', _onMentionReceived);
     _socket.on('attachment_uploaded', _onAttachmentUploaded);
+    _socket.on('message_deleted', _onMessageDeleted);
     _socket.on('typing_started', _onTypingStart);
     _socket.on('typing_stopped', _onTypingStop);
     _socket.on('typing_snapshot', _onTypingSnapshot);
@@ -776,6 +798,81 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     } finally {
       _liveReadInFlight = false;
     }
+  }
+
+  /// A reader opened one of our messages on web or another device.
+  void _onMessageRead(dynamic data) {
+    final payload = ChatV1Socket.asMap(data);
+    if (payload == null || payload['newly_marked'] == false) return;
+    final conversationId = (payload['conversation_id'] ?? '').toString();
+    if (conversationId.isNotEmpty && conversationId != _conversationId) return;
+    _applyReadReceiptUpdates(
+      [payload['message_id']],
+      readerId: payload['user_id'],
+      readAt: payload['read_at'],
+    );
+  }
+
+  /// The server includes the exact message IDs newly read by a conversation view.
+  void _onConversationRead(dynamic data) {
+    final payload = ChatV1Socket.asMap(data);
+    if (payload == null ||
+        (payload['conversation_id'] ?? '').toString() != _conversationId) {
+      return;
+    }
+    final ids = payload['read_message_ids'];
+    if (ids is! List || ids.isEmpty) return;
+    _applyReadReceiptUpdates(
+      ids,
+      readerId: payload['user_id'],
+      readAt: payload['last_read_at'],
+    );
+  }
+
+  void _applyReadReceiptUpdates(
+    List<dynamic> ids, {
+    required dynamic readerId,
+    dynamic readAt,
+  }) {
+    final uid = (readerId ?? '').toString();
+    if (uid.isEmpty) return;
+    final wanted =
+        ids.map((id) => id.toString()).where((id) => id.isNotEmpty).toSet();
+    if (wanted.isEmpty) return;
+    final updates = <String, ChatV1Message>{};
+    for (final message in _messages) {
+      if (!wanted.contains(message.id)) continue;
+      final updated = applyChatV1ReadReceipt(
+        message,
+        readerId: uid,
+        readAt: readAt?.toString(),
+      );
+      if (updated != null) updates[message.id] = updated;
+    }
+    if (updates.isEmpty || !mounted) return;
+    setState(() {
+      _messages = [
+        for (final message in _messages) updates[message.id] ?? message
+      ];
+    });
+    _persistMessagesCache();
+  }
+
+  /// Someone deleted a message for everyone (this or another device).
+  void _onMessageDeleted(dynamic data) {
+    final map = ChatV1Socket.asMap(data);
+    if (map == null) return;
+    final messageId = (map['message_id'] ?? map['messageId'] ?? '').toString();
+    if (messageId.isEmpty) return;
+    final idx = _messages.indexWhere((m) => m.id == messageId);
+    if (idx < 0) return;
+    _upsertMessage(
+      _messages[idx].copyWith(
+        body: 'This message was deleted',
+        isDeleted: true,
+        attachments: const [],
+      ),
+    );
   }
 
   void _onAttachmentUploaded(dynamic data) async {
@@ -1092,8 +1189,11 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     _typingDebounce?.cancel();
     _typingIdle?.cancel();
     _socket.off('message_created', _onMessageCreated);
+    _socket.off('message_read', _onMessageRead);
+    _socket.off('conversation_read', _onConversationRead);
     _socket.off('mention_received', _onMentionReceived);
     _socket.off('attachment_uploaded', _onAttachmentUploaded);
+    _socket.off('message_deleted', _onMessageDeleted);
     _socket.off('typing_started', _onTypingStart);
     _socket.off('typing_stopped', _onTypingStop);
     _socket.off('typing_snapshot', _onTypingSnapshot);
@@ -1167,6 +1267,10 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
   }
 
   Future<void> _send({List<int>? fileBytes, String? fileName}) async {
+    if (fileBytes == null && _pendingAttachments.isNotEmpty) {
+      await _sendPendingAttachments();
+      return;
+    }
     final text = _composer.text.trim();
     final hasFile = fileBytes != null && fileName != null;
     if ((text.isEmpty && !hasFile) || _sending) return;
@@ -1320,6 +1424,331 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     }
   }
 
+  // ── Multi-attachment staging (gallery photos / videos / documents) ──────
+
+  void _snack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _stageXFiles(List<XFile> files, {bool video = false}) async {
+    final rejected = <String>[];
+    final staged = <ChatV1PendingAttachment>[];
+    for (final file in files) {
+      var name = file.name;
+      if (video && !name.contains('.')) name = '$name.mp4';
+      int size = 0;
+      try {
+        size = File(file.path).lengthSync();
+      } catch (_) {}
+      if ((video ||
+              ChatV1PendingAttachment.kindForName(name) ==
+                  ChatV1PendingKind.video) &&
+          size > _maxVideoBytes) {
+        rejected.add(
+            '${name} ({(size / (1024 * 1024)).toStringAsFixed(1)} MB)');
+        continue;
+      }
+      staged.add(ChatV1PendingAttachment(
+        id: 'p${++_pendingSeq}',
+        name: name,
+        size: size,
+        path: file.path,
+      ));
+    }
+    if (!mounted) return;
+    if (staged.isNotEmpty) {
+      setState(() => _pendingAttachments.addAll(staged));
+    }
+    if (rejected.isNotEmpty) {
+      _snack('Too large, not added: ${rejected.join(', ')}. '
+          'Maximum video size is 100 MB.');
+    }
+  }
+
+  Future<void> _stagePlatformFiles(List<PlatformFile> files) async {
+    final rejected = <String>[];
+    final unreadable = <String>[];
+    final staged = <ChatV1PendingAttachment>[];
+    for (final f in files) {
+      final name = f.name;
+      final size = f.size;
+      if (ChatV1PendingAttachment.kindForName(name) ==
+              ChatV1PendingKind.video &&
+          size > _maxVideoBytes) {
+        rejected.add(
+            '${name} ({(size / (1024 * 1024)).toStringAsFixed(1)} MB)');
+        continue;
+      }
+      final hasPath = (f.path ?? '').isNotEmpty;
+      if (!hasPath && f.bytes == null) {
+        unreadable.add(name);
+        continue;
+      }
+      staged.add(ChatV1PendingAttachment(
+        id: 'p${++_pendingSeq}',
+        name: name,
+        size: size,
+        path: hasPath ? f.path : null,
+        bytes: hasPath ? null : f.bytes,
+      ));
+    }
+    if (!mounted) return;
+    if (staged.isNotEmpty) {
+      setState(() => _pendingAttachments.addAll(staged));
+    }
+    if (rejected.isNotEmpty) {
+      _snack('Too large, not added: ${rejected.join(', ')}. '
+          'Maximum video size is 100 MB.');
+    }
+    if (unreadable.isNotEmpty) {
+      _snack('Could not read: ${unreadable.join(', ')}');
+    }
+  }
+
+  void _removePendingAttachment(String id) {
+    if (_sending) return;
+    setState(() {
+      _pendingAttachments.removeWhere((a) => a.id == id);
+      if (_pendingAttachments.isEmpty) {
+        _pendingLinkMessageId = null;
+        _pendingLinkBody = null;
+      }
+    });
+  }
+
+  Future<List<int>> _pendingBytes(ChatV1PendingAttachment item) async {
+    final cached = item.bytes;
+    if (cached != null) return cached;
+    final path = item.path;
+    if (path == null || path.isEmpty) {
+      throw ChatV1ApiException('Could not read ${item.name}.');
+    }
+    // Read one file at a time so many large videos never sit in memory.
+    final Uint8List data = File(path).readAsBytesSync();
+    if (item.kind == ChatV1PendingKind.image) item.bytes = data;
+    return data;
+  }
+
+  /// Uploads every staged file, then posts ONE message carrying all of them
+  /// (same as the web chat composer). Files that fail stay staged for retry.
+  Future<void> _sendPendingAttachments() async {
+    if (_sending || _pendingAttachments.isEmpty) return;
+    final batch = List<ChatV1PendingAttachment>.of(_pendingAttachments);
+    final text = _composer.text.trim();
+    setState(() => _sending = true);
+
+    final replyParentId = _replyToId;
+    final parentMsg = replyParentId == null
+        ? null
+        : _messages.cast<ChatV1Message?>().firstWhere(
+              (m) => m?.id == replyParentId,
+              orElse: () => null,
+            );
+    final replyPreviewLocal = replyParentId == null
+        ? null
+        : ChatV1Utils.formatReplyPreview(
+            authorName: _replyAuthor ?? parentMsg?.authorName ?? 'Someone',
+            snippet: (_replyPreview != null && _replyPreview!.trim().isNotEmpty)
+                ? _replyPreview!
+                : (parentMsg != null
+                    ? ChatV1Utils.replySnippet(parentMsg)
+                    : 'Message'),
+          );
+    _mentionDraft.updateText(_composer.text);
+    final mentionedUserIds = _mentionDraft.mentionedUserIds;
+
+    try {
+      // 1) Upload first; never create a message without its files.
+      final failed = <ChatV1PendingAttachment>[];
+      for (final item in batch) {
+        if (item.isUploaded) continue;
+        if (mounted) setState(() => item.uploading = true);
+        try {
+          final bytes = await _pendingBytes(item);
+          final upload = await _api.uploadDiscussionAttachment(
+            bytes: bytes,
+            fileName: item.name,
+          );
+          final url = ChatV1Utils.resolveMediaUrl(
+            discussionUploadUrl(upload) ?? '',
+          );
+          if (url.isEmpty) {
+            throw ChatV1ApiException('File upload failed. Please try again.');
+          }
+          item.uploadedUrl = url;
+          item.uploadedName =
+              (upload?['filename'] ?? upload?['file_name'] ?? item.name)
+                  .toString();
+          item.error = null;
+        } catch (e) {
+          item.error = userFacingError(e);
+          failed.add(item);
+        } finally {
+          item.uploading = false;
+          if (mounted) setState(() {});
+        }
+      }
+      if (failed.isNotEmpty) {
+        if (!mounted) return;
+        setState(() => _sending = false);
+        _snack(failed.length == batch.length
+            ? 'Upload failed: ${failed.first.error}. Nothing was sent; tap Send to retry.'
+            : '${failed.length} of ${batch.length} files failed to upload '
+                '(${failed.map((f) => f.name).join(', ')}). Nothing was sent; '
+                'tap Send to retry or remove the failed files.');
+        return;
+      }
+
+      final payload = [
+        for (final item in batch)
+          {
+            'file_name': item.uploadedName ?? item.name,
+            'storage_path': item.uploadedUrl!,
+            'content_type': _guessContentType(item.uploadedName ?? item.name),
+            'file_size': item.size > 0 ? item.size : (item.bytes?.length ?? 0),
+          },
+      ];
+      final body = text.isNotEmpty ? text : 'Uploaded: ${batch.first.name}';
+
+      // 2) Create the message once (or reuse it if only linking failed).
+      var messageId = _pendingLinkMessageId;
+      ChatV1Message? mapped;
+      if (messageId == null) {
+        final created = await _api.sendMessage(
+          _conversationId,
+          body: body,
+          parentMessageId: int.tryParse(replyParentId ?? ''),
+          mentionedUserIds: mentionedUserIds,
+        );
+        var m = ChatV1Mapper.messageFromJson(created, currentUserId: _userId);
+        if (replyParentId != null) {
+          final apiPreview = m.replyPreview;
+          final useLocal = replyPreviewLocal != null &&
+              (ChatV1Utils.isWeakReplyPreview(apiPreview) ||
+                  apiPreview == null ||
+                  apiPreview.isEmpty);
+          m = m.copyWith(
+            parentMessageId:
+                (m.parentMessageId == null || m.parentMessageId!.isEmpty)
+                    ? replyParentId
+                    : m.parentMessageId,
+            replyPreview: useLocal ? replyPreviewLocal : apiPreview,
+          );
+        }
+        mapped = m;
+        messageId = m.id;
+      }
+
+      // 3) Link all uploaded files to that one message.
+      try {
+        await _api.attachMessageFiles(messageId, payload);
+      } catch (e) {
+        _pendingLinkMessageId = messageId;
+        _pendingLinkBody = body;
+        if (mapped != null && mounted) await _appendOwnMessage(mapped);
+        if (!mounted) return;
+        setState(() => _sending = false);
+        _snack('Message sent but attaching files failed: '
+            '${userFacingError(e)}. Tap Send to retry attaching.');
+        return;
+      }
+
+      List<ChatV1Attachment> atts = [];
+      try {
+        atts = await _refreshMessageAttachments(messageId);
+      } catch (_) {}
+      if (atts.isEmpty) {
+        atts = [
+          for (var i = 0; i < batch.length; i++)
+            ChatV1Attachment(
+              id: 'local-$i',
+              messageId: messageId,
+              fileName: payload[i]['file_name'] as String,
+              contentType: payload[i]['content_type'] as String,
+              fileSize: payload[i]['file_size'] as int,
+              storagePath: payload[i]['storage_path'] as String,
+              previewBytes: batch[i].kind == ChatV1PendingKind.image
+                  ? batch[i].bytes
+                  : null,
+            ),
+        ];
+      } else {
+        atts = [
+          for (var i = 0; i < atts.length; i++)
+            if (i < batch.length &&
+                batch[i].kind == ChatV1PendingKind.image &&
+                batch[i].bytes != null &&
+                atts[i].previewBytes == null)
+              ChatV1Attachment(
+                id: atts[i].id,
+                messageId: atts[i].messageId,
+                fileName: atts[i].fileName,
+                contentType: atts[i].contentType.isNotEmpty
+                    ? atts[i].contentType
+                    : payload[i]['content_type'] as String,
+                fileSize:
+                    atts[i].fileSize > 0 ? atts[i].fileSize : batch[i].size,
+                storagePath: atts[i].storagePath,
+                previewBytes: batch[i].bytes,
+              )
+            else
+              atts[i],
+        ];
+      }
+
+      if (mapped == null) {
+        final idx = _messages.indexWhere((m) => m.id == messageId);
+        if (idx >= 0) mapped = _messages[idx];
+      }
+      mapped ??= ChatV1Message(
+        id: messageId,
+        conversationId: _conversationId,
+        authorId: _userId,
+        authorName: 'You',
+        authorInitials: 'Y',
+        authorColor: ChatV1Utils.colorForId(_userId),
+        body: _pendingLinkBody ?? body,
+        sentAt: DateTime.now(),
+        type: ChatV1MsgType.text,
+        isMine: true,
+      );
+      mapped = mapped.copyWith(
+        attachments: atts,
+        type: atts.every((a) => a.isImage)
+            ? ChatV1MsgType.image
+            : (atts.every((a) => a.isVideo)
+                ? ChatV1MsgType.video
+                : (atts.any((a) => a.isPdf)
+                    ? ChatV1MsgType.pdf
+                    : ChatV1MsgType.document)),
+        fileName: atts.first.fileName,
+        fileMeta: atts.first.contentType,
+        body: text.isNotEmpty
+            ? text
+            : (_pendingLinkBody != null && _pendingLinkMessageId != null
+                ? mapped.body
+                : ''),
+      );
+
+      _composer.clear();
+      _stopMyTyping();
+      _pendingLinkMessageId = null;
+      _pendingLinkBody = null;
+      if (!mounted) return;
+      setState(() {
+        _pendingAttachments.removeWhere((a) => batch.contains(a));
+      });
+      await _appendOwnMessage(mapped);
+      if (!mounted) return;
+      setState(() => _sending = false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _sending = false);
+      _snack(userFacingError(e));
+    }
+  }
+
   String _guessContentType(String name) {
     final lower = name.toLowerCase();
     if (lower.endsWith('.png')) return 'image/png';
@@ -1351,9 +1780,26 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
         pending: _chatPendingCapture(isVideo: false),
       );
     } else {
-      file = await ImagePicker().pickImage(source: source, imageQuality: 85);
+      // Gallery: allow choosing several photos at once.
+      List<XFile> picked;
+      try {
+        picked = await ImagePicker().pickMultiImage(imageQuality: 85);
+      } catch (_) {
+        // Older devices without a multi picker: fall back to one photo.
+        final one =
+            await ImagePicker().pickImage(source: source, imageQuality: 85);
+        picked = one == null ? const <XFile>[] : [one];
+      }
+      if (picked.isEmpty || !mounted) return;
+      await _stageXFiles(picked);
+      return;
     }
     if (file == null) return;
+    if (_pendingAttachments.isNotEmpty) {
+      // Files already staged: add the photo to them instead of sending alone.
+      await _stageXFiles([file]);
+      return;
+    }
     final bytes = await file.readAsBytes();
     await _send(fileBytes: bytes, fileName: file.name);
   }
@@ -1391,11 +1837,19 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       final allowed = await ensureCameraPermission(context);
       if (!allowed || !mounted) return;
     }
-    final file = source == ImageSource.camera
-        ? await CameraCaptureRecovery.recordVideo(
-            pending: _chatPendingCapture(isVideo: true),
-          )
-        : await ImagePicker().pickVideo(source: source);
+    if (source == ImageSource.gallery) {
+      // Gallery: allow choosing several videos at once.
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.video,
+        allowMultiple: true,
+      );
+      if (result == null || result.files.isEmpty || !mounted) return;
+      await _stagePlatformFiles(result.files);
+      return;
+    }
+    final file = await CameraCaptureRecovery.recordVideo(
+      pending: _chatPendingCapture(isVideo: true),
+    );
     if (file == null || !mounted) return;
     final size = await file.length();
     if (size > _maxVideoBytes) {
@@ -1415,18 +1869,23 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
         const SnackBar(content: Text('Uploading video...')),
       );
     }
-    final bytes = await file.readAsBytes();
     var name = file.name;
     if (!name.contains('.')) name = '$name.mp4';
+    if (_pendingAttachments.isNotEmpty) {
+      await _stagePlatformFiles([
+        PlatformFile(name: name, size: size, path: file.path),
+      ]);
+      return;
+    }
+    final bytes = await file.readAsBytes();
     await _send(fileBytes: bytes, fileName: name);
   }
 
   Future<void> _pickFile() async {
-    final result = await FilePicker.platform.pickFiles(withData: true);
-    if (result == null || result.files.isEmpty) return;
-    final f = result.files.first;
-    if (f.bytes == null) return;
-    await _send(fileBytes: f.bytes, fileName: f.name);
+    // Documents: allow choosing several files at once; staged until Send.
+    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+    if (result == null || result.files.isEmpty || !mounted) return;
+    await _stagePlatformFiles(result.files);
   }
 
   /// DLR / DPR shortcut: project Internal channel, staff only.
@@ -1639,21 +2098,30 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                 _pinnedBanner(context),
               Expanded(child: _body(context)),
               // Important is a view-only feed for everyone.
+              if (!_readOnly &&
+                  !_isImportantChannel &&
+                  _pendingAttachments.isNotEmpty)
+                ChatV1PendingAttachmentsBar(
+                  items: _pendingAttachments,
+                  enabled: !_sending,
+                  onRemove: _removePendingAttachment,
+                ),
               if (!_readOnly && !_isImportantChannel)
-              ChatComposer(
-                controller: _composer,
-                onSend: () => _send(),
-                onCamera: _pickCamera,
-                onGallery: _pickGallery,
-                onVideo: _pickVideo,
-                onDocument: _pickFile,
-                onChanged: _onComposerChanged,
-                enabled: !_sending,
-                mentionPeople: _mentionPeople,
-                mentionDraft: _mentionDraft,
-                mentionsLoading: _mentionsLoading,
-                mentionsError: _mentionsError,
-              ),
+                ChatComposer(
+                  hasPendingAttachments: _pendingAttachments.isNotEmpty,
+                  controller: _composer,
+                  onSend: () => _send(),
+                  onCamera: _pickCamera,
+                  onGallery: _pickGallery,
+                  onVideo: _pickVideo,
+                  onDocument: _pickFile,
+                  onChanged: _onComposerChanged,
+                  enabled: !_sending,
+                  mentionPeople: _mentionPeople,
+                  mentionDraft: _mentionDraft,
+                  mentionsLoading: _mentionsLoading,
+                  mentionsError: _mentionsError,
+                ),
             ],
           ),
           // Floating DLR / DPR button (WhatsApp-style), above composer and
@@ -1668,46 +2136,48 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                 child: Stack(
                   clipBehavior: Clip.none,
                   children: [
-                FloatingActionButton.extended(
-                  heroTag: 'dlr_dpr',
-                  backgroundColor: ChatV1Theme.accent,
-                  foregroundColor: Colors.white,
-                  elevation: 4,
-                  extendedPadding: const EdgeInsets.symmetric(horizontal: 14),
-                  onPressed: _openDlrDpr,
-                  icon: const Icon(Icons.engineering_rounded, size: 20),
-                  label: const Text(
-                    'DLR/DPR',
-                    style: TextStyle(
-                        fontWeight: FontWeight.w700, fontSize: 13),
-                  ),
-                ),
-                if (_dlrDprUnseen > 0)
-                  Positioned(
-                    top: -4,
-                    right: -4,
-                    child: IgnorePointer(
-                      child: Container(
-                        constraints:
-                            const BoxConstraints(minWidth: 20, minHeight: 20),
-                        padding: const EdgeInsets.symmetric(horizontal: 5),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF25D366),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: Colors.white, width: 1.5),
-                        ),
-                        child: Text(
-                          dlrDprBadgeLabel(_dlrDprUnseen),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
+                    FloatingActionButton.extended(
+                      heroTag: 'dlr_dpr',
+                      backgroundColor: ChatV1Theme.accent,
+                      foregroundColor: Colors.white,
+                      elevation: 4,
+                      extendedPadding:
+                          const EdgeInsets.symmetric(horizontal: 14),
+                      onPressed: _openDlrDpr,
+                      icon: const Icon(Icons.engineering_rounded, size: 20),
+                      label: const Text(
+                        'DLR/DPR',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w700, fontSize: 13),
+                      ),
+                    ),
+                    if (_dlrDprUnseen > 0)
+                      Positioned(
+                        top: -4,
+                        right: -4,
+                        child: IgnorePointer(
+                          child: Container(
+                            constraints: const BoxConstraints(
+                                minWidth: 20, minHeight: 20),
+                            padding: const EdgeInsets.symmetric(horizontal: 5),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF25D366),
+                              borderRadius: BorderRadius.circular(10),
+                              border:
+                                  Border.all(color: Colors.white, width: 1.5),
+                            ),
+                            child: Text(
+                              dlrDprBadgeLabel(_dlrDprUnseen),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
                   ],
                 ),
               ),
@@ -2250,9 +2720,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       builder: (ctx) => _EditMessageDialog(initialText: visible),
     );
     if (!mounted) return;
-    if (nextVisible == null ||
-        nextVisible.isEmpty ||
-        nextVisible == visible) {
+    if (nextVisible == null || nextVisible.isEmpty || nextVisible == visible) {
       return;
     }
     final next = _editedMessageBody(msg.body, parsed, nextVisible);
@@ -2327,6 +2795,258 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     } catch (e) {
       _toast(userFacingError(e));
     }
+  }
+
+  bool get _iAmConversationAdmin {
+    final role =
+        (ChatV1Controller.instance.findChatById(_conversationId)?.myRole ?? '')
+            .trim()
+            .toLowerCase();
+    return role == 'admin' || role == 'owner';
+  }
+
+  /// Delete for everyone: the sender or a group admin, within one day.
+  bool _canDeleteForEveryone(ChatV1Message msg) {
+    if (msg.isDeleted || _readOnly || _isImportantChannel) return false;
+    final superAdmin = ChatV1Controller.instance.viewerIsSuperAdmin;
+    if (!superAdmin && !msg.isMine && !_iAmConversationAdmin) return false;
+    if (superAdmin) return true;
+    final age = DateTime.now().toUtc().difference(msg.sentAt.toUtc());
+    return age <= const Duration(days: 1);
+  }
+
+  bool _canViewMessageInfo(ChatV1Message msg) {
+    if (msg.isDeleted || int.tryParse(msg.id) == null) return false;
+    return msg.isMine ||
+        _iAmConversationAdmin ||
+        ChatV1Controller.instance.viewerIsSuperAdmin;
+  }
+
+  bool _canForward(ChatV1Message msg) {
+    if (msg.isDeleted ||
+        msg.type == ChatV1MsgType.system ||
+        msg.type == ChatV1MsgType.pinned ||
+        int.tryParse(msg.id) == null) {
+      return false;
+    }
+    return ChatV1Importance.parse(msg.body).body.trim().isNotEmpty ||
+        msg.attachments.isNotEmpty;
+  }
+
+  Future<void> _forwardMessage(ChatV1Message msg) async {
+    final ctrl = ChatV1Controller.instance;
+    final targets = <ChatV1ChatItem>[
+      for (final list in [ctrl.channels, ctrl.customGroups, ctrl.dms])
+        for (final item in list)
+          if (item.id != _conversationId &&
+              !item.readOnly &&
+              !item.isTaskHub &&
+              item.opensAs == ChatV1OpensAs.conversation &&
+              item.title.trim().toLowerCase() != 'important' &&
+              !item.title.toLowerCase().contains('weekly updates'))
+            item,
+    ];
+    if (targets.isEmpty) {
+      _toast('There is no other chat you can forward to');
+      return;
+    }
+    final picked = <String>{};
+    final chosen = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: ChatV1Theme.secondary(context),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * 0.7,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('Forward to',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w700)),
+                  ),
+                ),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final item in targets)
+                        CheckboxListTile(
+                          value: picked.contains(item.id),
+                          title: Text(item.title),
+                          subtitle: item.subtitle.isEmpty
+                              ? null
+                              : Text(item.subtitle,
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                          onChanged: (on) => setSheetState(() {
+                            if (on == true) {
+                              picked.add(item.id);
+                            } else {
+                              picked.remove(item.id);
+                            }
+                          }),
+                        ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton(
+                      onPressed: picked.isEmpty
+                          ? null
+                          : () => Navigator.pop(sheetContext, picked.toList()),
+                      child: Text(picked.isEmpty
+                          ? 'Forward'
+                          : 'Forward to ${picked.length}'),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (chosen == null || chosen.isEmpty) return;
+    try {
+      final result = await _api.forwardMessage(msg.id, chosen);
+      final failed = (result['failed_count'] as num?)?.toInt() ?? 0;
+      final done = (result['forwarded_count'] as num?)?.toInt() ?? 0;
+      String? firstError;
+      final rows = result['results'];
+      if (rows is List) {
+        for (final r in rows) {
+          if (r is Map && r['ok'] != true && r['error'] != null) {
+            firstError = r['error'].toString();
+            break;
+          }
+        }
+      }
+      _toast(failed == 0
+          ? 'Forwarded to $done ${done == 1 ? 'chat' : 'chats'}'
+          : 'Forwarded to $done, $failed failed${firstError == null ? '' : ': $firstError'}');
+    } catch (e) {
+      _toast(userFacingError(e));
+    }
+  }
+
+  Future<void> _showMessageInfo(ChatV1Message msg) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: ChatV1Theme.secondary(context),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(sheetContext).size.height * 0.7,
+          ),
+          child: FutureBuilder<Map<String, dynamic>>(
+            future: _api.getMessageInfo(msg.id),
+            builder: (context, snap) {
+              if (snap.connectionState != ConnectionState.done) {
+                return const Padding(
+                  padding: EdgeInsets.all(32),
+                  child: Center(child: CircularProgressIndicator()),
+                );
+              }
+              if (snap.hasError || snap.data == null) {
+                return Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(userFacingError(snap.error ?? 'Could not load')),
+                );
+              }
+              final info = snap.data!;
+              List<Map<String, dynamic>> rows(String key) {
+                final raw = info[key];
+                return raw is List
+                    ? [
+                        for (final r in raw)
+                          if (r is Map) Map<String, dynamic>.from(r),
+                      ]
+                    : const [];
+              }
+
+              Widget section(String title, List<Map<String, dynamic>> list,
+                  {bool showTime = false}) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                      child: Text(title,
+                          style: const TextStyle(
+                              fontSize: 13, fontWeight: FontWeight.w700)),
+                    ),
+                    if (list.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 16),
+                        child: Text('No one yet'),
+                      ),
+                    for (final p in list)
+                      ListTile(
+                        dense: true,
+                        title: Text((p['name'] ?? 'User').toString()),
+                        subtitle: (p['role'] ?? '').toString().isEmpty
+                            ? null
+                            : Text(p['role'].toString()),
+                        trailing: showTime
+                            ? Text((p['read_at_ist'] ?? '').toString(),
+                                style: const TextStyle(fontSize: 11))
+                            : null,
+                      ),
+                  ],
+                );
+              }
+
+              final edited = (info['edited_at_ist'] ?? '').toString();
+              return SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(16, 16, 16, 0),
+                      child: Text('Message info',
+                          style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700)),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                      child: Text(
+                        'Sent ${info['sent_at_ist'] ?? ''}'
+                        '${edited.isEmpty ? '' : ' · edited $edited'}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    section(
+                        'Read by (${info['read_count'] ?? 0})', rows('read_by'),
+                        showTime: true),
+                    section(
+                        'Delivered to, not read yet (${info['delivered_count'] ?? 0})',
+                        rows('delivered_to')),
+                    const SizedBox(height: 12),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _shareToGeneral(ChatV1Message msg) async {
@@ -2447,8 +3167,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
   void _messageActions(BuildContext context, ChatV1Message msg) {
     if (msg.isDeleted) return;
     final canShareGeneral = !_isImportantChannel && !_readOnly;
-    final isMarkedImportant =
-        ChatV1Importance.parse(msg.body).kind == 'marked';
+    final isMarkedImportant = ChatV1Importance.parse(msg.body).kind == 'marked';
     showModalBottomSheet(
       context: context,
       backgroundColor: ChatV1Theme.secondary(context),
@@ -2473,35 +3192,35 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                 ),
                 const SizedBox(height: 12),
                 if (!_readOnly)
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: ['👍', '❤️', '😂', '😮', '😢', '🔥']
-                      .map(
-                        (e) => InkWell(
-                          onTap: () {
-                            Navigator.pop(sheetContext);
-                            _reactToMessage(msg, e);
-                          },
-                          borderRadius: BorderRadius.circular(999),
-                          child: Padding(
-                            padding: const EdgeInsets.all(8),
-                            child:
-                                Text(e, style: const TextStyle(fontSize: 28)),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: ['👍', '❤️', '😂', '😮', '😢', '🔥']
+                        .map(
+                          (e) => InkWell(
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              _reactToMessage(msg, e);
+                            },
+                            borderRadius: BorderRadius.circular(999),
+                            child: Padding(
+                              padding: const EdgeInsets.all(8),
+                              child:
+                                  Text(e, style: const TextStyle(fontSize: 28)),
+                            ),
                           ),
-                        ),
-                      )
-                      .toList(),
-                ),
+                        )
+                        .toList(),
+                  ),
                 const Divider(height: 16),
                 if (!_readOnly)
-                ListTile(
-                  leading: const Icon(Icons.reply_rounded),
-                  title: const Text('Reply'),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    _startReply(msg);
-                  },
-                ),
+                  ListTile(
+                    leading: const Icon(Icons.reply_rounded),
+                    title: const Text('Reply'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      _startReply(msg);
+                    },
+                  ),
                 if (canShareGeneral && isMarkedImportant)
                   ListTile(
                     leading: const Icon(Icons.campaign_outlined),
@@ -2520,6 +3239,15 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                       _shareToGeneral(msg);
                     },
                   ),
+                if (_canForward(msg))
+                  ListTile(
+                    leading: const Icon(Icons.shortcut_rounded),
+                    title: const Text('Forward'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      _afterActionSheet(() => _forwardMessage(msg));
+                    },
+                  ),
                 ListTile(
                   leading: const Icon(Icons.copy_rounded),
                   title: const Text('Copy'),
@@ -2529,19 +3257,19 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                   },
                 ),
                 if (!_readOnly)
-                ListTile(
-                  leading: Icon(
-                    msg.isPinned
-                        ? Icons.push_pin_rounded
-                        : Icons.push_pin_outlined,
+                  ListTile(
+                    leading: Icon(
+                      msg.isPinned
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                    ),
+                    title: Text(msg.isPinned ? 'Unpin' : 'Pin'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      _pinMessage(msg);
+                    },
                   ),
-                  title: Text(msg.isPinned ? 'Unpin' : 'Pin'),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    _pinMessage(msg);
-                  },
-                ),
-                if (msg.isMine && !_readOnly) ...[
+                if (msg.isMine && !_readOnly)
                   ListTile(
                     leading: const Icon(Icons.edit_rounded),
                     title: const Text('Edit'),
@@ -2550,17 +3278,26 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                       _afterActionSheet(() => _editMessage(msg));
                     },
                   ),
+                if (_canViewMessageInfo(msg))
+                  ListTile(
+                    leading: const Icon(Icons.info_outline_rounded),
+                    title: const Text('Message info'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      _afterActionSheet(() => _showMessageInfo(msg));
+                    },
+                  ),
+                if (_canDeleteForEveryone(msg))
                   ListTile(
                     leading: const Icon(Icons.delete_outline_rounded,
                         color: ChatV1Theme.rejected),
-                    title: const Text('Delete',
+                    title: const Text('Delete for everyone',
                         style: TextStyle(color: ChatV1Theme.rejected)),
                     onTap: () {
                       Navigator.pop(sheetContext);
                       _afterActionSheet(() => _deleteMessage(msg));
                     },
                   ),
-                ],
               ],
             ),
           ),

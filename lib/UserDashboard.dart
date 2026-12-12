@@ -1100,6 +1100,15 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
   Map<String, dynamic> get _clearPaymentTask =>
       buildClearOutstandingPaymentTask(amount: _totalOutstanding);
 
+  /// BIL-56: when the dashboard loaded tasks a moment ago, All Tasks opens from
+  /// that data instead of calling get_tasks a second time.
+  DateTime? _tasksLoadedAt;
+  bool get _tasksFreshForOpen {
+    final at = _tasksLoadedAt;
+    if (at == null || _tasks.isEmpty) return false;
+    return DateTime.now().difference(at) < const Duration(seconds: 45);
+  }
+
   List<dynamic> _tasksForMyTasksScreen() {
     final tasks = List<dynamic>.from(_tasks);
     pinClearOutstandingPaymentTask(
@@ -1232,16 +1241,16 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     }).join('||');
   }
 
-  Future<void> loadTasks({bool silent = false}) async {
+  Future<void> loadTasks({bool silent = false, bool force = false}) async {
     if (!mounted) return;
 
     final inFlight = _tasksLoad;
-    if (inFlight != null) {
+    if (inFlight != null && !force) {
       await inFlight;
       if (!mounted || silent) return;
     }
 
-    final run = _loadTasksNow(silent: silent);
+    final run = _loadTasksNow(silent: silent, force: force);
     _tasksLoad = run;
     try {
       await run;
@@ -1250,7 +1259,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     }
   }
 
-  Future<void> _loadTasksNow({required bool silent}) async {
+  Future<void> _loadTasksNow({required bool silent, bool force = false}) async {
     if (!mounted) return;
 
     final showLoader = !silent && _tasks.isEmpty;
@@ -1268,6 +1277,9 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       String? userId = prefs.getString('userId') ?? prefs.getString('user_id');
       String? apiToken = prefs.getString('api_token');
       String? projectId = prefs.getString('project_id');
+      final role = (prefs.getString('role') ?? '').trim().toLowerCase();
+      final isClient = role == 'client';
+      final hasProjectId = projectId != null && projectId.isNotEmpty;
 
       if (userId == null || apiToken == null) {
         throw Exception('Missing credentials. Please log in again.');
@@ -1276,12 +1288,13 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       final provider = DataProvider();
       List<dynamic> allTasks = await provider.loadUserTasks(
         projectId: projectId,
-        applyProjectId: projectId != null && projectId.isNotEmpty,
+        applyProjectId: hasProjectId,
+        force: force || (!isClient && hasProjectId && !silent),
       );
 
       await provider.cacheSalesSopIdsFromTasks(allTasks);
       String? salesSopId;
-      if (projectId != null && projectId.isNotEmpty) {
+      if (hasProjectId) {
         salesSopId = await provider.resolveSalesSopId(
           projectId: projectId,
           apiToken: apiToken,
@@ -1289,27 +1302,43 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
         );
       }
 
-      // API uses OR logic across filters. Keep this user's tasks for the
-      // selected project, including workflow rows keyed by sales_sop_id.
-      allTasks = filterTasksForProjectAndAssignee(
-        allTasks,
-        userId: userId,
-        projectId: projectId,
-        alsoMatchProjectIds: [
-          if (salesSopId != null && salesSopId.isNotEmpty) salesSopId,
-        ],
-      );
+      if (!isClient && hasProjectId) {
+        // Inside a project for non-Clients: show all pending project tasks;
+        // own tasks stay completable and others are view-only.
+        allTasks = filterProjectPendingTasksForViewer(
+          allTasks,
+          userId: userId,
+          projectId: projectId,
+          alsoMatchProjectIds: [
+            if (salesSopId != null && salesSopId.isNotEmpty) salesSopId,
+          ],
+          // BIL-56: keep completed tasks so All Tasks shows the real Completed
+          // count. Home "recent tasks" still hides them (filterActiveRecentTasks).
+          includeCompleted: true,
+        );
+      } else {
+        // Client login & non-project scope keep assignee-only filtering.
+        allTasks = filterTasksForProjectAndAssignee(
+          allTasks,
+          userId: userId,
+          projectId: projectId,
+          alsoMatchProjectIds: [
+            if (salesSopId != null && salesSopId.isNotEmpty) salesSopId,
+          ],
+        );
 
-      // Sort by creation date (newest first)
-      allTasks.sort((a, b) {
-        if (a is! Map || b is! Map) return 0;
-        String aDate = (a['created_at'] ?? '').toString();
-        String bDate = (b['created_at'] ?? '').toString();
-        return bDate.compareTo(aDate);
-      });
+        // Sort by creation date (newest first)
+        allTasks.sort((a, b) {
+          if (a is! Map || b is! Map) return 0;
+          String aDate = (a['created_at'] ?? '').toString();
+          String bDate = (b['created_at'] ?? '').toString();
+          return bDate.compareTo(aDate);
+        });
+      }
 
       if (!mounted) return;
       final changed = _tasksDeltaKey(_tasks) != _tasksDeltaKey(allTasks);
+      _tasksLoadedAt = DateTime.now();
       if (changed || showLoader || _tasksError != null) {
         setState(() {
           _tasks = allTasks;
@@ -1339,8 +1368,11 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
   }
 
   Future<List<dynamic>> _refreshTasksForMyTasks() async {
-    await loadTasks(silent: true);
-    await _loadOutstandingPayments();
+    // BIL-56: tasks and outstanding payments are independent; load together.
+    await Future.wait<void>([
+      loadTasks(silent: true, force: true),
+      _loadOutstandingPayments(),
+    ]);
     return _tasksForMyTasksScreen();
   }
 
@@ -2440,9 +2472,11 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
   void _openAllTasks() {
     _navigateToWidget(
       MyTasksScreen(
+        title: 'All Tasks',
         tasks: _tasksForMyTasksScreen(),
         onRefresh: _refreshTasksForMyTasks,
         initialTabIndex: 0,
+        skipInitialRefresh: _tasksFreshForOpen,
       ),
     );
   }
@@ -2459,7 +2493,8 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       });
       return;
     }
-    if (isIndentProofReviewTask(task) || isIndentProofDeeplinkTask(task)) {
+    if (!isTaskViewOnly(task) &&
+        (isIndentProofReviewTask(task) || isIndentProofDeeplinkTask(task))) {
       if (isIndentProofReviewTask(task)) {
         openIndentProofReviewFromTask(
           context,
@@ -2475,6 +2510,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     }
     _navigateToWidget(
       MyTasksScreen(
+        title: 'All Tasks',
         tasks: _tasksForMyTasksScreen(),
         onRefresh: _refreshTasksForMyTasks,
         focusTaskId: task['id']?.toString(),
@@ -3059,8 +3095,10 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
         'title': 'My tasks',
         'icon': Icons.pending_actions_rounded,
         'route': () => MyTasksScreen(
+              title: 'All Tasks',
               tasks: _tasksForMyTasksScreen(),
               onRefresh: _refreshTasksForMyTasks,
+              skipInitialRefresh: _tasksFreshForOpen,
             ),
       });
       menuItems.add({
@@ -4403,6 +4441,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     if (canonical == 'my_tasks') {
       await _navigateToWidget(
         MyTasksScreen(
+          title: 'All Tasks',
           tasks: _tasksForMyTasksScreen(),
           onRefresh: _refreshTasksForMyTasks,
         ),
@@ -4602,7 +4641,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
   String _quickActionLabel(String title) {
     switch (title) {
       case 'My tasks':
-        return _isClientUser ? 'Tasks' : 'My tasks';
+        return 'All task';
       case 'Project Timeline':
         return 'Timeline';
       case 'Indents':

@@ -2,6 +2,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:buildAhome/services/receipts_agreements_service.dart';
 
 void main() {
+  test('receipts use the formatted IST timestamp for display', () {
+    final result = parseReceiptsAgreementsPayload({
+      'groups': [
+        {
+          'id': 'agreements',
+          'label': 'Agreements',
+          'documents': [
+            {
+              'doc_id': 2,
+              'name': 'Agreement.pdf',
+              'url': 'https://x/files/a.pdf',
+              'uploaded_at_iso': '2026-01-01T10:00:00',
+              'uploaded_at_display': '01-Jan-2026 10:00 AM',
+            },
+          ],
+        },
+      ],
+    }, projectId: '15');
+    expect(result.groups.single.documents.single.uploadedAt,
+        '01-Jan-2026 10:00 AM');
+  });
+
   test('receipts payload parses groups and hides empty tabs', () {
     final result = parseReceiptsAgreementsPayload({
       'success': true,

@@ -569,6 +569,7 @@ class LegacyClientDashboardScreenState extends State<LegacyClientDashboardScreen
       'route': () async {
         final tasks = await fetchTasksForCurrentUser();
         return MyTasksScreen(
+          title: 'All Tasks',
           tasks: tasks,
           onRefresh: fetchTasksForCurrentUser,
         );

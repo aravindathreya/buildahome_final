@@ -103,6 +103,9 @@ class ChatComposer extends StatefulWidget {
   final VoidCallback? onVideo;
   final ValueChanged<String>? onChanged;
   final bool enabled;
+
+  /// True when files are staged above the composer; shows Send without text.
+  final bool hasPendingAttachments;
   final List<AttachmentOption> extraAttachmentOptions;
   final List<ChatV1MentionPerson> mentionPeople;
   final ChatV1MentionDraft? mentionDraft;
@@ -119,6 +122,7 @@ class ChatComposer extends StatefulWidget {
     this.onVideo,
     this.onChanged,
     this.enabled = true,
+    this.hasPendingAttachments = false,
     this.extraAttachmentOptions = const [],
     this.mentionPeople = const [],
     this.mentionDraft,
@@ -132,6 +136,7 @@ class ChatComposer extends StatefulWidget {
 
 class _ChatComposerState extends State<ChatComposer> {
   bool _hasText = false;
+  bool get _canSend => _hasText || widget.hasPendingAttachments;
   ChatV1MentionTrigger? _mention;
 
   @override
@@ -149,6 +154,10 @@ class _ChatComposerState extends State<ChatComposer> {
   @override
   void didUpdateWidget(covariant ChatComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.hasPendingAttachments != widget.hasPendingAttachments &&
+        mounted) {
+      setState(() {});
+    }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerTick);
       widget.controller.addListener(_onControllerTick);
@@ -309,12 +318,12 @@ class _ChatComposerState extends State<ChatComposer> {
                             enabled: widget.enabled,
                             onChanged: _handleChanged,
                             onSubmitted: (_) {
-                              if (_hasText) widget.onSend();
+                              if (_canSend) widget.onSend();
                             },
                           ),
                         ),
                         CameraButton(
-                          visible: !_hasText,
+                          visible: !_canSend,
                           onTap: widget.enabled ? widget.onCamera : null,
                         ),
                       ],
@@ -323,7 +332,7 @@ class _ChatComposerState extends State<ChatComposer> {
                 ),
               ),
               SendButton(
-                visible: _hasText,
+                visible: _canSend,
                 onTap: widget.enabled ? widget.onSend : null,
               ),
             ],

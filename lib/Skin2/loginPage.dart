@@ -21,6 +21,7 @@ import '../services/push/push_notification_service.dart';
 import '../services/screen_capture_policy.dart';
 import '../services/data_provider.dart';
 import '../services/profile_picture_service.dart';
+import '../widgets/opening_project_splash.dart';
 
 class LoginScreenNew extends StatefulWidget {
   /// Set by [AppLogout] so a freshly logged-out session never auto-opens
@@ -343,6 +344,42 @@ class LoginScreenNewState extends State<LoginScreenNew>
             ),
           );
         },
+      ),
+      (route) => false,
+    );
+    ProfilePictureService.startupHandoffInProgress = false;
+    await AppDeepLinkService.instance.onAppReady();
+    await PushNotificationService.instance.markAppReady();
+  }
+
+  Future<void> _openClientHomeWithWelcome() async {
+    _dismissKeyboard();
+    if (showLoginForm && _formFadeController.value > 0) {
+      await _formFadeController.reverse();
+    } else if (showSplash) {
+      await _exitSplash();
+      if (!mounted) return;
+    }
+    if (!mounted) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    final projectName = (prefs.getString('project_name') ??
+            prefs.getString('client_name') ??
+            prefs.getString('username') ??
+            '')
+        .trim();
+
+    await Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+      PageRouteBuilder(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        opaque: true,
+        pageBuilder: (context, animation, secondaryAnimation) =>
+            OpeningProjectGate(
+          projectName: projectName,
+          prepare: () => DataProvider().openHome(force: false),
+          child: Home(),
+        ),
       ),
       (route) => false,
     );
@@ -742,7 +779,7 @@ class LoginScreenNewState extends State<LoginScreenNew>
 
         if (!mounted) return;
         if (role == 'Client') {
-          await _openAppScreen(Home());
+          await _openClientHomeWithWelcome();
         } else {
           await _openAppScreen(AdminDashboard());
         }

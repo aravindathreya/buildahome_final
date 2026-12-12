@@ -923,6 +923,7 @@ Future<Map<String, dynamic>> mergeWorkflowTaskDetail(
     final existingGate = workflowDelayGate(merged);
     final existingGated = isWorkflowDelayGated(merged);
 
+    final bool preViewOnly = isTaskViewOnly(task);
     for (final key in const [
       'workflow_status',
       'workflow_status_label',
@@ -930,6 +931,8 @@ Future<Map<String, dynamic>> mergeWorkflowTaskDetail(
       'can_update_workflow_task',
       'can_approve_workflow_task',
       'can_complete_workflow_task',
+      'can_complete',
+      'view_only',
       'indent_reason_blocks_complete',
       'indent_reason_block_message',
       'pending_manager_approval',
@@ -947,6 +950,17 @@ Future<Map<String, dynamic>> mergeWorkflowTaskDetail(
       if (payload[key] != null) {
         merged[key] = payload[key];
       }
+    }
+    if (preViewOnly || isTaskViewOnly(merged)) {
+      merged['view_only'] = true;
+      merged['is_assigned_to_me'] = false;
+      merged['can_complete'] = false;
+      merged['can_mark_complete'] = false;
+      merged['can_update'] = false;
+      merged['can_update_workflow_task'] = false;
+      merged['can_complete_workflow_task'] = false;
+      merged['can_approve_workflow_task'] = false;
+      merged['is_workflow_approval_task'] = false;
     }
 
     final incomingGateRaw =
@@ -1131,6 +1145,76 @@ List<dynamic> filterTasksForProjectAndAssignee(
     }
     return true;
   }).toList();
+}
+
+bool isTaskViewOnly(Map task) {
+  if (_truthyValue(task['view_only'])) return true;
+  if (task.containsKey('is_assigned_to_me') &&
+      _falseyValue(task['is_assigned_to_me'])) {
+    return true;
+  }
+  return false;
+}
+
+/// Pending tasks in one project for non-Client mobile view.
+/// Own tasks keep completion enabled and sort first; other users' pending tasks
+/// remain visible as view-only with completion/action flags cleared.
+///
+/// BIL-56: [includeCompleted] keeps the project's completed tasks too, so the
+/// All Tasks screen can show a real Completed count (the server already sends
+/// them for staff inside a project).
+List<dynamic> filterProjectPendingTasksForViewer(
+  List<dynamic> tasks, {
+  required String userId,
+  required String projectId,
+  Iterable<String>? alsoMatchProjectIds,
+  bool includeCompleted = false,
+}) {
+  final out = <Map<String, dynamic>>[];
+  for (final raw in tasks) {
+    if (raw is! Map) continue;
+    if (!includeCompleted && isTaskCompletedStatus(raw)) continue;
+    if (projectId.isNotEmpty &&
+        !isTaskForProject(
+          raw,
+          projectId,
+          alsoMatchIds: alsoMatchProjectIds,
+        )) {
+      continue;
+    }
+    final copy = Map<String, dynamic>.from(raw);
+    final bool belongs;
+    if (copy.containsKey('is_assigned_to_me')) {
+      belongs = _truthyValue(copy['is_assigned_to_me']);
+    } else if (copy.containsKey('view_only')) {
+      belongs = !_truthyValue(copy['view_only']);
+    } else {
+      belongs =
+          isTaskAssignedToUser(copy, userId) || isWorkflowReviewerTask(copy);
+    }
+    copy['is_assigned_to_me'] = belongs;
+    copy['view_only'] = !belongs;
+    copy['is_team_task'] = false;
+    if (!belongs) {
+      copy['can_complete'] = false;
+      copy['can_mark_complete'] = false;
+      copy['can_update'] = false;
+      copy['can_update_workflow_task'] = false;
+      copy['can_complete_workflow_task'] = false;
+      copy['can_approve_workflow_task'] = false;
+      copy['is_workflow_approval_task'] = false;
+    }
+    out.add(copy);
+  }
+  out.sort((a, b) {
+    final aMine = a['is_assigned_to_me'] == true ? 1 : 0;
+    final bMine = b['is_assigned_to_me'] == true ? 1 : 0;
+    if (aMine != bMine) return bMine.compareTo(aMine);
+    final aDate = (a['created_at'] ?? '').toString();
+    final bDate = (b['created_at'] ?? '').toString();
+    return bDate.compareTo(aDate);
+  });
+  return out;
 }
 
 /// Tasks assigned to (or awaiting review by) the signed-in user.
@@ -1686,6 +1770,11 @@ class MyTasksScreen extends StatefulWidget {
   final int initialTabIndex;
   final String? focusTaskId;
   final bool embedded;
+  final String title;
+
+  /// BIL-56: the caller just loaded [tasks]; do not fetch them again on open.
+  /// Pull-to-refresh and the refresh icon still reload.
+  final bool skipInitialRefresh;
 
   const MyTasksScreen({
     Key? key,
@@ -1694,6 +1783,8 @@ class MyTasksScreen extends StatefulWidget {
     this.initialTabIndex = 0,
     this.focusTaskId,
     this.embedded = false,
+    this.title = 'My Tasks',
+    this.skipInitialRefresh = false,
   }) : super(key: key);
 
   @override
@@ -1749,15 +1840,8 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       _showAssignedToMeOnly ||
       _showCreatedByMeOnly;
 
-  /// Team tab is shown for eligible roles that have juniors (or while we are
-  /// still finding out). Users with no team never see it.
-  bool get _showTeamTab =>
-      _teamRoleEligible &&
-      _teamServerEligible &&
-      (!_teamLoadedOnce ||
-          _teamMembers.isNotEmpty ||
-          _teamTasks.isNotEmpty ||
-          _teamError != null);
+  /// Team Tasks tab has been removed for all roles.
+  bool get _showTeamTab => false;
 
   bool get _isTeamScope => _teamScope && _showTeamTab && !widget.embedded;
 
@@ -1821,13 +1905,14 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       });
     });
     _loadCurrentUserId();
-    unawaited(_loadTeamTasks());
     if (widget.onRefresh == null) {
       unawaited(_reloadOutstandingPaymentTask());
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _refreshTasks();
-    });
+    if (!widget.skipInitialRefresh) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _refreshTasks();
+      });
+    }
   }
 
   @override
@@ -1919,7 +2004,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       _currentUserId =
           prefs.getString('userId') ?? prefs.getString('user_id');
       _currentUserRole = prefs.getString('role');
-      _teamRoleEligible = isMobileTeamTasksEligibleRole(_currentUserRole);
+      _teamRoleEligible = false;
     });
   }
 
@@ -1986,10 +2071,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   }
 
   Future<void> _refreshAll() async {
-    await Future.wait<void>([
-      _refreshTasks(),
-      _loadTeamTasks(silent: true),
-    ]);
+    await _refreshTasks();
   }
 
   @override
@@ -2672,7 +2754,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
     }
 
     return ThemedScaffold(
-      title: 'My Tasks',
+      title: widget.title,
       headerDrop: 15,
       automaticallyImplyLeading: false,
       leading: IconButton(
@@ -3215,7 +3297,9 @@ class _TaskCardState extends State<_TaskCard> {
   Widget? _buildTaskOverflowMenu({
     required String taskId,
     required bool isCreatedByMe,
+    bool viewOnly = false,
   }) {
+    if (viewOnly) return null;
     final showPaymentProof = _showPaymentProofMenu;
     if (_isWorkflowTask && !showPaymentProof) return null;
 
@@ -3291,7 +3375,7 @@ class _TaskCardState extends State<_TaskCard> {
   }
 
   Future<void> _loadWorkflowDetail({bool hideActions = true}) async {
-    if (_task['is_workflow_task'] != true) return;
+    if (_task['is_workflow_task'] != true || isTaskViewOnly(_task)) return;
 
     final alreadyComplete =
         kCompletedTaskStatuses.contains(normalizeTaskStatusValue(_task));
@@ -3398,8 +3482,11 @@ class _TaskCardState extends State<_TaskCard> {
             .format(outstandingAmountFromTask(task))
         : null;
     final uploadedPhotos = _uploadedPhotos;
-    final showApprovalButtons = shouldShowWorkflowApprovalButtons(task);
-    final completeAction = _findSwipeCompleteAction(workflowActions);
+    final viewOnly = isTaskViewOnly(task);
+    final showApprovalButtons =
+        !viewOnly && shouldShowWorkflowApprovalButtons(task);
+    final completeAction =
+        viewOnly ? null : _findSwipeCompleteAction(workflowActions);
     // One timer banner while gated; delay_timer action is filtered out of buttons.
     final showDelayGateBanner = delayGated && delayGateData.isNotEmpty;
     final showIndentReasonBanner = isIndentReasonBlockingComplete(task);
@@ -3410,7 +3497,7 @@ class _TaskCardState extends State<_TaskCard> {
         (task['user_id'] ?? task['created_by'])?.toString() ?? '';
     final isCreatedByMe =
         _currentUserId != null && taskUserId == _currentUserId;
-    final showStatusEditor = !_isWorkflowTask && _statusExpanded;
+    final showStatusEditor = !viewOnly && !_isWorkflowTask && _statusExpanded;
 
     final footerChildren = <Widget>[
       if (showStatusEditor) _buildStatusDropdown(taskId, status),
@@ -3452,7 +3539,8 @@ class _TaskCardState extends State<_TaskCard> {
       ],
       // PC/APC indent review is a normal erp_tasks row (not always is_workflow_task).
       // Read action_id / action_label / native_screen / indent_id from task JSON.
-      if (!_isLoadingWorkflowDetail &&
+      if (!viewOnly &&
+          !_isLoadingWorkflowDetail &&
           isIndentReviewApproveTask(task) &&
           !kCompletedTaskStatuses.contains(status)) ...[
         const SizedBox(height: 10),
@@ -3464,7 +3552,8 @@ class _TaskCardState extends State<_TaskCard> {
               : 'Check & approve',
           onOpen: () => openIndentViewOpenFromTask(context, task),
         ),
-      ] else if (widget.showWorkflowActions &&
+      ] else if (!viewOnly &&
+          widget.showWorkflowActions &&
           _isWorkflowTask &&
           !_isLoadingWorkflowDetail) ...[
         if (isIndentProofReviewTask(task) &&
@@ -3546,7 +3635,7 @@ class _TaskCardState extends State<_TaskCard> {
       isSelected: widget.isSelected,
       tintedBackground: true,
       onTap: clearPayment ? _openClearOutstandingPayment : null,
-      onSwipeComplete: clearPayment || completeAction == null
+      onSwipeComplete: viewOnly || clearPayment || completeAction == null
           ? null
           : () => _handleSwipeComplete(completeAction),
       swipeCompleteLabel: completeAction == null
@@ -3557,6 +3646,7 @@ class _TaskCardState extends State<_TaskCard> {
           : _buildTaskOverflowMenu(
               taskId: taskId,
               isCreatedByMe: isCreatedByMe,
+              viewOnly: viewOnly,
             ),
       footer: footerChildren.isEmpty
           ? null

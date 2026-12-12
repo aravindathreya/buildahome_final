@@ -12,6 +12,7 @@ class ChatV1Importance {
     required this.body,
   });
 
+  static final _forwarded = RegExp(r'^Forwarded · (.+)$');
   static final _mark = RegExp(r'^Marked as important(?: · (.+))?$');
   static final _sharedDot = RegExp(r'^Shared from (.+?) · (.+)$');
   static final _sharedBy = RegExp(r'^Shared from (.+?) by (.+)$');
@@ -22,6 +23,15 @@ class ChatV1Importance {
     final nl = text.indexOf('\n');
     final first = (nl == -1 ? text : text.substring(0, nl)).trimRight();
     final rest = nl == -1 ? '' : text.substring(nl + 1);
+    final fwd = _forwarded.firstMatch(first);
+    if (fwd != null) {
+      return ChatV1Importance(
+        kind: 'forwarded',
+        channel: '',
+        by: (fwd.group(1) ?? '').trim(),
+        body: rest,
+      );
+    }
     final mark = _mark.firstMatch(first);
     if (mark != null) {
       return ChatV1Importance(

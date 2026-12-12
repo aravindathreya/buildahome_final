@@ -2,7 +2,7 @@ import 'package:buildAhome/chat_v1/chat_v1_api.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('groups unread chats by sales SOP id and ERP project id', () {
+  test('groups project message unread but excludes task unread', () {
     final hints = ChatProjectUnread.fromConversationRows([
       {
         'id': 41,
@@ -30,13 +30,13 @@ void main() {
       },
     ]);
 
-    expect(hints['1038']?.unread, 3);
+    expect(hints['1038']?.unread, 2);
     expect(hints['3326859']?.unread, 2);
-    expect(hints['1038']?.conversationId, '77');
-    expect(hints['1038']?.conversationTitle, 'Site');
+    expect(hints['1038']?.conversationId, '41');
+    expect(hints['1038']?.conversationTitle, 'General');
     expect(
       hints['1038']?.activityAt,
-      DateTime.parse('2026-10-05T12:00:00Z'),
+      DateTime.parse('2026-10-05T10:00:00Z'),
     );
     expect(
       hints['3326859']?.activityAt,

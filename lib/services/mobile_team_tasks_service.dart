@@ -4,39 +4,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_base.dart';
 import 'api_http.dart';
-import 'rbac_service.dart';
 
-/// Returns true for Project Manager, Project Coordinator (PC),
-/// Assistant Project Coordinator (APC), and QC Head — including aliases.
-bool isMobileTeamTasksEligibleRole(String? role) {
-  final raw = (role ?? '').trim();
-  if (raw.isEmpty) return false;
-  for (final candidate in <String>[
-    raw,
-    RBACService().normalizeRole(raw) ?? '',
-  ]) {
-    final normalized = candidate
-        .toLowerCase()
-        .trim()
-        .replaceAll(RegExp(r'[_-]+'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ');
-    if (normalized.isEmpty) continue;
-    if (normalized == 'project manager' ||
-        normalized == 'pm' ||
-        normalized == 'project coordinator' ||
-        normalized == 'project co ordinator' ||
-        normalized == 'pc' ||
-        normalized == 'assistant project coordinator' ||
-        normalized == 'assistant project co ordinator' ||
-        normalized == 'apc' ||
-        normalized == 'apcc' ||
-        normalized == 'qc head' ||
-        normalized == 'qchead') {
-      return true;
-    }
-  }
-  return false;
-}
+/// Team Tasks feature has been removed for all roles (including PC, PM, APC,
+/// and QC Head).
+bool isMobileTeamTasksEligibleRole(String? role) => false;
 
 class MobileTeamMember {
   final int userId;

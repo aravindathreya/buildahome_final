@@ -107,6 +107,44 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.readUpTo.length, before);
 
+    // A web read updates the sender's already-open phone in real time.
+    raw.onevent({
+      'data': [
+        'message_read',
+        {
+          'conversation_id': 1,
+          'message_id': 20,
+          'user_id': 2,
+          'read_at': '2026-10-05T12:00:00',
+          'newly_marked': true,
+        }
+      ]
+    });
+    await tester.pumpAndSettle();
+    var cachedOwn = ctrl.cachedMessages('1')!.singleWhere((m) => m.id == '20');
+    expect(cachedOwn.read, isTrue);
+    expect(cachedOwn.readSummary.readCount, 1);
+    expect(cachedOwn.readSummary.reads.single['user_id'], '2');
+
+    // Whole-conversation web reads include exact newly-read message IDs.
+    emit(25, 7);
+    await tester.pumpAndSettle();
+    raw.onevent({
+      'data': [
+        'conversation_read',
+        {
+          'conversation_id': 1,
+          'user_id': 3,
+          'last_read_at': '2026-10-05T12:01:00',
+          'read_message_ids': [25],
+        }
+      ]
+    });
+    await tester.pumpAndSettle();
+    cachedOwn = ctrl.cachedMessages('1')!.singleWhere((m) => m.id == '25');
+    expect(cachedOwn.readSummary.readCount, 1);
+    expect(cachedOwn.readSummary.reads.single['user_id'], '3');
+
     // Someone else's message while open: read on the server, up to that id.
     emit(21, 2);
     await tester.pumpAndSettle();

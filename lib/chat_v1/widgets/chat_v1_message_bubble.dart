@@ -266,6 +266,32 @@ class Cv1MessageBubble extends StatelessWidget {
 
   Widget _importanceCaption(BuildContext context) {
     final imp = _importance;
+    if (imp.kind == 'forwarded') {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.shortcut_rounded,
+                size: 13, color: ChatV1Theme.textMuted(context)),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                imp.by.isEmpty ? 'Forwarded' : 'Forwarded · from ${imp.by}',
+                style: TextStyle(
+                  fontFamily: ChatV1Theme.fontFamily,
+                  color: ChatV1Theme.textMuted(context),
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                  fontWeight: FontWeight.w500,
+                  height: 1.25,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     final name = imp.by.isNotEmpty
         ? imp.by
         : (imp.kind == 'shared'

@@ -140,13 +140,17 @@ WorkflowDocumentUpload? _documentFromJson(Map<String, dynamic> map) {
     url: url,
     contentType: map['content_type']?.toString(),
     isLatest: true,
-    uploadedAt: uploadedIso.isNotEmpty
-        ? uploadedIso
-        : (uploadedRaw.isNotEmpty ? uploadedRaw : null),
+    uploadedAt:
+        (map['uploaded_at_display']?.toString().trim().isNotEmpty == true)
+            ? map['uploaded_at_display'].toString().trim()
+            : (uploadedIso.isNotEmpty
+                ? uploadedIso
+                : (uploadedRaw.isNotEmpty ? uploadedRaw : null)),
     uploadedBy: map['uploaded_by']?.toString(),
     status: 'uploaded',
     sectionId: 'all_approved_docs',
-    sectionLabel: source == 'approved_doc' ? 'Approved DOC' : 'Project documents',
+    sectionLabel:
+        source == 'approved_doc' ? 'Approved DOC' : 'Project documents',
     categoryId: 'office_documents',
     categoryLabel: 'Office Documents',
     clientJourneyKey: 'office_documents',

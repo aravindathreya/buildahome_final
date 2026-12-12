@@ -1,3 +1,4 @@
+import 'package:buildAhome/MyTasksScreen.dart';
 import 'package:buildAhome/services/mobile_team_tasks_service.dart';
 import 'package:buildAhome/widgets/team_tasks_header.dart';
 import 'package:flutter/material.dart';
@@ -5,20 +6,91 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('team tasks role + helpers', () {
-    test('PM / PC / APC / QC Head are eligible for the Team tab', () {
-      expect(isMobileTeamTasksEligibleRole('Project Manager'), isTrue);
-      expect(isMobileTeamTasksEligibleRole('Project Coordinator'), isTrue);
+    test('Team Tasks is disabled for all roles including PM / PC / APC / QC Head', () {
+      expect(isMobileTeamTasksEligibleRole('Project Manager'), isFalse);
+      expect(isMobileTeamTasksEligibleRole('Project Coordinator'), isFalse);
       expect(isMobileTeamTasksEligibleRole('Assistant Project Coordinator'),
-          isTrue);
-      expect(isMobileTeamTasksEligibleRole('apc'), isTrue);
-      expect(isMobileTeamTasksEligibleRole('QC Head'), isTrue);
-      expect(isMobileTeamTasksEligibleRole('qc head'), isTrue);
-      expect(isMobileTeamTasksEligibleRole('qc_head'), isTrue);
+          isFalse);
+      expect(isMobileTeamTasksEligibleRole('apc'), isFalse);
+      expect(isMobileTeamTasksEligibleRole('QC Head'), isFalse);
+      expect(isMobileTeamTasksEligibleRole('qc head'), isFalse);
+      expect(isMobileTeamTasksEligibleRole('qc_head'), isFalse);
       expect(isMobileTeamTasksEligibleRole('QC'), isFalse);
       expect(isMobileTeamTasksEligibleRole('Site Engineer'), isFalse);
       expect(isMobileTeamTasksEligibleRole('Client'), isFalse);
       expect(isMobileTeamTasksEligibleRole(''), isFalse);
       expect(isMobileTeamTasksEligibleRole(null), isFalse);
+    });
+
+    test('filterProjectPendingTasksForViewer keeps pending project tasks with own completable and others view-only', () {
+      final filtered = filterProjectPendingTasksForViewer(
+        [
+          {
+            'id': 1,
+            'project_id': '100',
+            'assigned_to': '50',
+            'status': 'pending',
+            'created_at': '2026-12-08T10:00:00',
+          },
+          {
+            'id': 2,
+            'project_id': '100',
+            'assigned_to': '99',
+            'status': 'pending',
+            'is_assigned_to_me': false,
+            'view_only': true,
+            'can_complete': true,
+            'can_complete_workflow_task': true,
+            'can_approve_workflow_task': true,
+            'created_at': '2026-12-09T11:00:00',
+          },
+          {
+            'id': 5,
+            'project_id': '100',
+            'assigned_to': '99',
+            'status': 'pending',
+            'can_complete': true,
+            'created_at': '2026-12-09T10:30:00',
+          },
+          {
+            'id': 3,
+            'project_id': '100',
+            'assigned_to': '50',
+            'status': 'completed',
+            'created_at': '2026-12-09T12:00:00',
+          },
+          {
+            'id': 4,
+            'project_id': '200',
+            'assigned_to': '99',
+            'status': 'pending',
+            'created_at': '2026-12-09T12:00:00',
+          },
+        ],
+        userId: '50',
+        projectId: '100',
+      );
+
+      expect(filtered.map((t) => (t as Map)['id']).toList(), [1, 2, 5]);
+      final own = filtered[0] as Map<String, dynamic>;
+      final other = filtered[1] as Map<String, dynamic>;
+      final fallbackOther = filtered[2] as Map<String, dynamic>;
+
+      expect(isTaskViewOnly(own), isFalse);
+      expect(own['is_assigned_to_me'], isTrue);
+      expect(own['view_only'], isFalse);
+
+      expect(isTaskViewOnly(other), isTrue);
+      expect(other['is_assigned_to_me'], isFalse);
+      expect(other['view_only'], isTrue);
+      expect(other['can_complete'], isFalse);
+      expect(other['can_mark_complete'], isFalse);
+      expect(other['can_update_workflow_task'], isFalse);
+      expect(other['can_complete_workflow_task'], isFalse);
+      expect(other['can_approve_workflow_task'], isFalse);
+
+      expect(isTaskViewOnly(fallbackOther), isTrue);
+      expect(fallbackOther['can_complete'], isFalse);
     });
 
     test('indent approval stage and title come from the task note', () {

@@ -17,6 +17,7 @@ import '../../user_facing_error.dart';
 /// Difference of Cost list — opened from "Update and Doc" channel.
 class ChatV1DocListScreen extends StatefulWidget {
   final String? salesSopId;
+
   /// Opens group info (members) for the Upgrades & Additions channel.
   final VoidCallback? onOpenInfo;
 
@@ -368,12 +369,25 @@ class _ChatV1DocListScreenState extends State<ChatV1DocListScreen> {
                           ),
                           if (doc.unread)
                             Container(
-                              width: 8,
-                              height: 8,
-                              margin: const EdgeInsets.only(left: 8, top: 4),
-                              decoration: const BoxDecoration(
-                                color: ChatV1Theme.unread,
-                                shape: BoxShape.circle,
+                              margin: const EdgeInsets.only(left: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: ChatV1Theme.unread.withOpacity(.14),
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color: ChatV1Theme.unread.withOpacity(.35),
+                                ),
+                              ),
+                              child: Text(
+                                'Unread${doc.unreadCount > 1 ? ' ${doc.unreadCount}' : ''}',
+                                style: const TextStyle(
+                                  color: ChatV1Theme.unread,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                ),
                               ),
                             ),
                         ],

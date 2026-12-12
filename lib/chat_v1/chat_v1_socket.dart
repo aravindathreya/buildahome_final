@@ -505,7 +505,8 @@ class ChatV1Socket with WidgetsBindingObserver {
       ..on('conversation_read', (data) => _emitLocal('conversation_read', data))
       ..on('message_read', (data) => _emitLocal('message_read', data))
       ..on('attachment_uploaded',
-          (data) => _emitLocal('attachment_uploaded', data));
+          (data) => _emitLocal('attachment_uploaded', data))
+      ..on('message_deleted', (data) => _emitLocal('message_deleted', data));
 
     // These callbacks live on Manager, and Socket.dispose does not remove
     // them. Bind once across logout/login when reusing the Manager.

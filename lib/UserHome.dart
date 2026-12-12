@@ -65,14 +65,17 @@ class _HomeState extends State<Home> {
     final prefs = await SharedPreferences.getInstance();
     final role = prefs.getString('role');
     final isClient = (role ?? '').trim().toLowerCase() == 'client';
-    final projectId = prefs.getString('project_id')?.trim();
-    final hasProject = projectId != null && projectId.isNotEmpty;
+    var projectId = prefs.getString('project_id')?.trim();
+    var hasProject = projectId != null && projectId.isNotEmpty;
 
-    // Paint from what is already saved. A missing project id or generation
-    // response is filled in after the shell is visible.
+    // Resolve the client project and generation before painting a home shell.
+    if (isClient && !hasProject) {
+      projectId = await DataProvider().ensureClientProjectSelected();
+      hasProject = projectId != null && projectId.isNotEmpty;
+    }
     await ClientGenerationService.instance.ensureLoaded(
       projectId: hasProject ? projectId : null,
-      waitForNetwork: false,
+      waitForNetwork: true,
     );
     if (!mounted) return;
     setState(() {
@@ -88,7 +91,6 @@ class _HomeState extends State<Home> {
     });
     unawaited(AppDeepLinkService.instance.onAppReady());
     unawaited(PushNotificationService.instance.markAppReady());
-
     if (isClient && !hasProject) {
       unawaited(_resolveMissingProject());
     }

@@ -744,21 +744,42 @@ class ChatV1Api {
     await delete('$chatPrefix/messages/$messageId');
   }
 
+  /// Forward a message into other chats. Returns the server result:
+  /// {results: [{conversation_id, ok, error, message}], forwarded_count, failed_count}.
+  Future<Map<String, dynamic>> forwardMessage(
+    String messageId,
+    List<String> conversationIds,
+  ) async {
+    final data = await post(
+      '$chatPrefix/messages/$messageId/forward',
+      body: {
+        'conversation_ids': [
+          for (final id in conversationIds) int.tryParse(id) ?? id,
+        ],
+      },
+    );
+    if (data is Map) return Map<String, dynamic>.from(data);
+    throw ChatV1ApiException('Unexpected forward response');
+  }
+
+  /// Who read a message (IST times from the server) and who has not opened it.
+  Future<Map<String, dynamic>> getMessageInfo(String messageId) async {
+    final data = await get('$chatPrefix/messages/$messageId/info');
+    if (data is Map) return Map<String, dynamic>.from(data);
+    throw ChatV1ApiException('Unexpected message info response');
+  }
+
   Future<void> markConversationRead(
     String conversationId, {
     String? upToMessageId,
   }) async {
-    try {
-      await post(
-        '$chatPrefix/conversations/$conversationId/read',
-        body: {
-          if (upToMessageId != null)
-            'up_to_message_id': int.tryParse(upToMessageId) ?? upToMessageId,
-        },
-      );
-    } catch (_) {
-      // Optional endpoint — ignore if missing.
-    }
+    await post(
+      '$chatPrefix/conversations/$conversationId/read',
+      body: {
+        if (upToMessageId != null)
+          'up_to_message_id': int.tryParse(upToMessageId) ?? upToMessageId,
+      },
+    );
   }
 
   Future<void> addReaction(String messageId, String emoji) async {
@@ -1064,6 +1085,13 @@ class ChatProjectUnread {
     final activity = <String, DateTime>{};
     final withMessage = <String>{};
     for (final row in rows) {
+      final contextType =
+          (row['context_type'] ?? '').toString().trim().toLowerCase();
+      if (contextType == 'erp_task' || contextType == 'workflow_item_run') {
+        // Project Tasks has a separate badge; never add its unread count to
+        // the project's message-thread total in the fallback summary.
+        continue;
+      }
       final unread = rowUnread(row);
       final when = _activityAt(row);
       final conversationId =
@@ -1179,8 +1207,7 @@ class ChatProjectUnread {
             ? (row['last_message'] as Map)['created_at']
             : null) ??
         row['updated_at'];
-    return ChatV1Utils.parseDate(raw) ??
-        DateTime.fromMillisecondsSinceEpoch(0);
+    return ChatV1Utils.parseDate(raw) ?? DateTime.fromMillisecondsSinceEpoch(0);
   }
 }
 
