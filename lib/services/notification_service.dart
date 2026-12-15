@@ -94,6 +94,39 @@ class NotificationService {
     });
   }
 
+  /// Marks a single notification read locally immediately and notifies the server.
+  Future<void> markNotificationAsRead(Map<String, dynamic> notification) async {
+    final userId = await _resolveUserId();
+    if (userId == null) return;
+
+    final targetKey = fingerprint(notification);
+    final updated = notificationsNotifier.value
+        .map((n) {
+          if (fingerprint(n) == targetKey) {
+            return Map<String, dynamic>.from(n)..['unread'] = 0;
+          }
+          return n;
+        })
+        .toList(growable: false);
+    _applyLocalState(updated, userId: userId, syncedAt: _lastSyncedAt);
+    await _persist(userId, updated);
+
+    final notifId = notification['id']?.toString().trim();
+    try {
+      final params = <String, String>{
+        'user_id': userId,
+        if (notifId != null && notifId.isNotEmpty && notifId != 'null')
+          'notification_id': notifId,
+      };
+      await http
+          .get(
+            Uri.parse('$_baseUrl/API/mark_notifications_as_read')
+                .replace(queryParameters: params),
+          )
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {}
+  }
+
   Future<void> clear() async {
     final prefs = await SharedPreferences.getInstance();
     if (_userId != null) {

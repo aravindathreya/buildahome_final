@@ -40,12 +40,34 @@ class NotificationNavigator {
         _snack('This link is no longer available.');
         return false;
       case NotificationKind.paymentProof:
-        await Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => const UploadPaymentProofScreen(),
-          ),
+        final prefs = await SharedPreferences.getInstance();
+        final role = (prefs.getString('role') ?? '').trim().toLowerCase();
+        if (role == 'client') {
+          if (!context.mounted) return false;
+          await Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const UploadPaymentProofScreen(),
+            ),
+          );
+          return true;
+        }
+        final pid =
+            target.projectId?.trim() ?? (prefs.getString('project_id') ?? '').trim();
+        if (pid.isNotEmpty) {
+          return _openProject(
+            context,
+            NotificationTarget(
+              kind: NotificationKind.project,
+              projectId: pid,
+              projectName: target.projectName,
+            ),
+          );
+        }
+        if (!context.mounted) return false;
+        return _openTask(
+          context,
+          const NotificationTarget(kind: NotificationKind.task),
         );
-        return true;
       case NotificationKind.indentProof:
         await openIndentProofScreen(context, indentId: target.indentId!);
         return true;
@@ -145,17 +167,20 @@ class NotificationNavigator {
       return false;
     }
     if (!context.mounted) return false;
-    if (taskId != null &&
+    final hasTask = taskId != null &&
         taskId.isNotEmpty &&
-        !NotificationTarget.taskListContains(tasks, taskId)) {
-      _snack('This task is no longer available.');
-      return false;
+        NotificationTarget.taskListContains(tasks, taskId);
+    if (taskId != null && taskId.isNotEmpty && !hasTask) {
+      if (target.projectId != null && target.projectId!.trim().isNotEmpty) {
+        return _openProject(context, target);
+      }
+      _snack('Opening your tasks (this item may already be completed).');
     }
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => MyTasksScreen(
           tasks: tasks,
-          focusTaskId: taskId,
+          focusTaskId: hasTask ? taskId : null,
           onRefresh: fetchTasksForCurrentUser,
         ),
       ),

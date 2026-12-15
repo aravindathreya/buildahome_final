@@ -12,6 +12,117 @@ import 'widgets/skeleton_loader.dart';
 
 const int kNotificationPageSize = 20;
 
+DateTime? parseNotificationTimestamp(
+  String raw, {
+  DateTime? now,
+}) {
+  final value = raw.trim();
+  if (value.isEmpty) return null;
+
+  final refNow = now ?? DateTime.now();
+  if (value == '0' ||
+      value.toLowerCase() == 'just now' ||
+      value.toLowerCase() == 'now') {
+    return refNow;
+  }
+
+  final asInt = int.tryParse(value);
+  if (asInt != null) {
+    if (asInt > 1000000000000) {
+      return DateTime.fromMillisecondsSinceEpoch(asInt);
+    }
+    if (asInt > 1000000000) {
+      return DateTime.fromMillisecondsSinceEpoch(asInt * 1000);
+    }
+  }
+
+  final asDouble = double.tryParse(value);
+  if (asDouble != null && asDouble > 1000000000) {
+    return DateTime.fromMillisecondsSinceEpoch((asDouble * 1000).round());
+  }
+
+  try {
+    return DateTime.parse(value).toLocal();
+  } catch (_) {}
+
+  for (final pattern in const [
+    'yyyy-MM-dd HH:mm:ss',
+    'dd-MM-yyyy HH:mm:ss',
+    'dd/MM/yyyy HH:mm:ss',
+    'dd-MM-yyyy hh:mm a',
+    'dd MMM yyyy HH:mm',
+    'd MMM yyyy HH:mm',
+    'yyyy-MM-dd',
+    'dd MMM yyyy',
+    'd MMM yyyy',
+  ]) {
+    try {
+      return DateFormat(pattern).parse(value).toLocal();
+    } catch (_) {}
+  }
+
+  for (final pattern in const [
+    'EEEE d MMMM HH:mm',
+    'EEEE dd MMMM H:m',
+    'EEEE dd MMMM HH:mm',
+    'd MMM HH:mm',
+    'dd MMM HH:mm',
+  ]) {
+    try {
+      final parsed = DateFormat(pattern).parse(value);
+      // Yearless server formats default to 1970; anchor to current year and
+      // step back one year across Dec->Jan rollover.
+      var candidate = DateTime(
+        refNow.year,
+        parsed.month,
+        parsed.day,
+        parsed.hour,
+        parsed.minute,
+        parsed.second,
+      );
+      if (candidate.isAfter(refNow.add(const Duration(days: 2)))) {
+        candidate = DateTime(
+          refNow.year - 1,
+          parsed.month,
+          parsed.day,
+          parsed.hour,
+          parsed.minute,
+          parsed.second,
+        );
+      }
+      return candidate;
+    } catch (_) {}
+  }
+
+  final lower = value.toLowerCase();
+
+  final minuteMatch = RegExp(r'(\d+)\s*minutes?\s*ago').firstMatch(lower);
+  if (minuteMatch != null) {
+    return refNow.subtract(Duration(minutes: int.parse(minuteMatch.group(1)!)));
+  }
+
+  final hourMatch = RegExp(r'(\d+)\s*hours?\s*ago').firstMatch(lower);
+  if (hourMatch != null) {
+    return refNow.subtract(Duration(hours: int.parse(hourMatch.group(1)!)));
+  }
+
+  if (lower.contains('yesterday')) {
+    return refNow.subtract(const Duration(days: 1));
+  }
+
+  final dayMatch = RegExp(r'(\d+)\s*days?\s*ago').firstMatch(lower);
+  if (dayMatch != null) {
+    return refNow.subtract(Duration(days: int.parse(dayMatch.group(1)!)));
+  }
+
+  final weekMatch = RegExp(r'(\d+)\s*weeks?\s*ago').firstMatch(lower);
+  if (weekMatch != null) {
+    return refNow.subtract(Duration(days: 7 * int.parse(weekMatch.group(1)!)));
+  }
+
+  return null;
+}
+
 class Notifications extends StatelessWidget {
   const Notifications({super.key});
 
@@ -20,6 +131,26 @@ class Notifications extends StatelessWidget {
     return ThemedScaffold(
       title: 'Notifications',
       backgroundColor: AppTheme.darkBackgroundPrimary,
+      actions: [
+        ValueListenableBuilder<int>(
+          valueListenable: NotificationService.instance.unreadCountNotifier,
+          builder: (context, unread, _) {
+            if (unread <= 0) return const SizedBox.shrink();
+            return TextButton.icon(
+              onPressed: () => NotificationService.instance.markAllAsRead(),
+              icon: const Icon(
+                Icons.done_all_rounded,
+                color: Colors.white,
+                size: 18,
+              ),
+              label: const Text(
+                'Mark all read',
+                style: TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            );
+          },
+        ),
+      ],
       body: const SafeArea(child: NotificationPageBody()),
     );
   }
@@ -53,6 +184,9 @@ class NotificationPageBodyState extends State<NotificationPageBody> {
 
   @override
   void dispose() {
+    if (_service.unreadCount > 0) {
+      unawaited(_service.markAllAsRead());
+    }
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
@@ -121,80 +255,7 @@ class NotificationPageBodyState extends State<NotificationPageBody> {
     return null;
   }
 
-  DateTime? _tryParseDate(String raw) {
-    final value = raw.trim();
-    if (value.isEmpty) return null;
-
-    if (value == '0' ||
-        value.toLowerCase() == 'just now' ||
-        value.toLowerCase() == 'now') {
-      return DateTime.now();
-    }
-
-    final asInt = int.tryParse(value);
-    if (asInt != null) {
-      if (asInt > 1000000000000) {
-        return DateTime.fromMillisecondsSinceEpoch(asInt);
-      }
-      if (asInt > 1000000000) {
-        return DateTime.fromMillisecondsSinceEpoch(asInt * 1000);
-      }
-    }
-
-    final asDouble = double.tryParse(value);
-    if (asDouble != null && asDouble > 1000000000) {
-      return DateTime.fromMillisecondsSinceEpoch((asDouble * 1000).round());
-    }
-
-    try {
-      return DateTime.parse(value).toLocal();
-    } catch (_) {}
-
-    for (final pattern in [
-      'yyyy-MM-dd HH:mm:ss',
-      'dd-MM-yyyy HH:mm:ss',
-      'dd/MM/yyyy HH:mm:ss',
-      'yyyy-MM-dd',
-      'dd MMM yyyy',
-      'd MMM yyyy',
-      'EEEE d MMMM HH:mm',
-      'EEEE dd MMMM H:m',
-      'EEEE dd MMMM HH:mm',
-    ]) {
-      try {
-        return DateFormat(pattern).parse(value).toLocal();
-      } catch (_) {}
-    }
-
-    final lower = value.toLowerCase();
-    final now = DateTime.now();
-
-    final minuteMatch = RegExp(r'(\d+)\s*minutes?\s*ago').firstMatch(lower);
-    if (minuteMatch != null) {
-      return now.subtract(Duration(minutes: int.parse(minuteMatch.group(1)!)));
-    }
-
-    final hourMatch = RegExp(r'(\d+)\s*hours?\s*ago').firstMatch(lower);
-    if (hourMatch != null) {
-      return now.subtract(Duration(hours: int.parse(hourMatch.group(1)!)));
-    }
-
-    if (lower.contains('yesterday')) {
-      return now.subtract(const Duration(days: 1));
-    }
-
-    final dayMatch = RegExp(r'(\d+)\s*days?\s*ago').firstMatch(lower);
-    if (dayMatch != null) {
-      return now.subtract(Duration(days: int.parse(dayMatch.group(1)!)));
-    }
-
-    final weekMatch = RegExp(r'(\d+)\s*weeks?\s*ago').firstMatch(lower);
-    if (weekMatch != null) {
-      return now.subtract(Duration(days: 7 * int.parse(weekMatch.group(1)!)));
-    }
-
-    return null;
-  }
+  DateTime? _tryParseDate(String raw) => parseNotificationTimestamp(raw);
 
   String _groupLabelFor(DateTime? date) {
     if (date == null) return 'Earlier';
@@ -272,6 +333,7 @@ class NotificationPageBodyState extends State<NotificationPageBody> {
     if (_opening) return;
     setState(() => _opening = true);
     try {
+      unawaited(NotificationService.instance.markNotificationAsRead(notification));
       await NotificationNavigator.open(context, notification);
     } finally {
       if (mounted) setState(() => _opening = false);

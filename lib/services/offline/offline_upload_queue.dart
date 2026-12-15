@@ -23,6 +23,7 @@ import 'package:flutter/material.dart' show SnackBar, Text;
 import '../../app_navigator.dart';
 
 import '../../user_facing_error.dart';
+import 'offline_upload_background.dart';
 import 'offline_upload_models.dart';
 import 'offline_upload_store.dart';
 import 'offline_upload_worker.dart';
@@ -63,6 +64,7 @@ class OfflineUploads extends ChangeNotifier {
   OfflineUploadWorker? _worker;
   bool _started = false;
   Timer? _timer;
+  final List<Timer> _reconnectTimers = [];
   // ignore: unused_field
   StreamSubscription<dynamic>? _connectivity;
   List<OfflineGroup> _groups = const [];
@@ -105,15 +107,107 @@ class OfflineUploads extends ChangeNotifier {
       fileExists: (path) => File(path).exists(),
       onChanged: () => unawaited(refresh()),
       onGroupUploaded: _cleanupGroupFiles,
+      onLog: (msg) => debugPrint('[OfflineUploads] $msg'),
     );
+  }
+
+  void _cancelReconnectTimers() {
+    for (final t in _reconnectTimers) {
+      t.cancel();
+    }
+    _reconnectTimers.clear();
+  }
+
+  void _scheduleReconnectKicks() {
+    _cancelReconnectTimers();
+    unawaited(kick(force: true));
+    for (final delay in const [
+      Duration(seconds: 3),
+      Duration(seconds: 8),
+      Duration(seconds: 15),
+    ]) {
+      _reconnectTimers.add(Timer(delay, () {
+        if (_online && pendingCount > 0) {
+          unawaited(kick(force: true));
+        }
+      }));
+    }
   }
 
   /// Starts listeners. Safe to call more than once. Never throws.
   Future<void> start() async {
     if (_started) return;
     _started = true;
+    final bgRunning = await OfflineBackgroundScheduler.isBackgroundRunning();
+    if (!bgRunning) {
+      try {
+        // After a crash or kill mid-upload, "uploading" rows go back to waiting.
+        for (final s in await _activeStore.allSteps()) {
+          if (s.status == OfflineStepStatus.uploading) {
+            s.status = OfflineStepStatus.waiting;
+            await _activeStore.updateStep(s);
+          }
+        }
+      } catch (_) {}
+    }
+    await isOnline();
     try {
-      // After a crash or kill mid-upload, "uploading" rows go back to waiting.
+      _connectivity = Connectivity().onConnectivityChanged.listen((results) {
+        final online = results.any((r) => r != ConnectivityResult.none);
+        _online = online;
+        notifyListeners();
+        if (online) {
+          _scheduleReconnectKicks();
+        } else {
+          _cancelReconnectTimers();
+        }
+      });
+    } catch (_) {}
+    _timer ??= Timer.periodic(const Duration(seconds: 15), (_) {
+      if (pendingCount > 0 && _online) unawaited(kick());
+    });
+    await refresh();
+    await _syncBackgroundSchedule();
+    if (_online && pendingCount > 0 && !bgRunning) {
+      _scheduleReconnectKicks();
+    }
+  }
+
+  /// Called when the app comes back to the foreground.
+  void onAppResumed() {
+    unawaited(() async {
+      await refresh();
+      if (await isOnline() && pendingCount > 0) {
+        _scheduleReconnectKicks();
+      }
+    }());
+  }
+
+  /// Called when the app moves to the background so the OS can drain pending
+  /// uploads even if the user closes the app completely.
+  void onAppPaused() {
+    unawaited(_syncBackgroundSchedule());
+  }
+
+  Future<void> _syncBackgroundSchedule() async {
+    try {
+      final all = await _activeStore.allSteps();
+      final hasPending = all.any((s) =>
+          (s.status == OfflineStepStatus.waiting ||
+              s.status == OfflineStepStatus.uploading) &&
+          s.lastError != kOfflinePausedLogin);
+      if (hasPending) {
+        await OfflineBackgroundScheduler.schedule();
+      } else {
+        await OfflineBackgroundScheduler.cancel();
+      }
+    } catch (_) {}
+  }
+
+  /// Runs inside a headless background engine (WorkManager / BGTaskScheduler).
+  /// Returns `'done'` if no retryable waiting uploads remain, or `'retry'`.
+  Future<String> runBackgroundPass() async {
+    try {
       for (final s in await _activeStore.allSteps()) {
         if (s.status == OfflineStepStatus.uploading) {
           s.status = OfflineStepStatus.waiting;
@@ -122,30 +216,45 @@ class OfflineUploads extends ChangeNotifier {
       }
     } catch (_) {}
     try {
-      _connectivity = Connectivity().onConnectivityChanged.listen((results) {
-        final online = results.any((r) => r != ConnectivityResult.none);
-        _online = online;
-        notifyListeners();
-        if (online) unawaited(kick(force: true));
+      await _w.runOnce(force: true);
+    } catch (e) {
+      debugPrint('[OfflineUploads] runBackgroundPass error: $e');
+    }
+    var hasRetryable = false;
+    try {
+      final creds = await _readCredentials();
+      final all = await _activeStore.allSteps();
+      hasRetryable = all.any((s) {
+        final userMatch = s.userId.isEmpty ||
+            creds.userId.isEmpty ||
+            s.userId == creds.userId;
+        return userMatch &&
+            (s.status == OfflineStepStatus.waiting ||
+                s.status == OfflineStepStatus.uploading) &&
+            s.lastError != kOfflinePausedLogin;
       });
     } catch (_) {}
-    _timer ??= Timer.periodic(const Duration(seconds: 90), (_) {
-      unawaited(kick());
-    });
-    await refresh();
-    unawaited(kick(force: true));
-  }
-
-  /// Called when the app comes back to the foreground.
-  void onAppResumed() {
-    unawaited(kick(force: true));
+    final store = _activeStore;
+    if (store is SqfliteOfflineUploadStore) {
+      try {
+        await store.close();
+      } catch (_) {}
+    }
+    return hasRetryable ? 'retry' : 'done';
   }
 
   Future<void> kick({bool force = false}) async {
+    if (await OfflineBackgroundScheduler.isBackgroundRunning()) {
+      await refresh();
+      return;
+    }
     try {
       await _w.runOnce(force: force);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[OfflineUploads] kick error: $e');
+    }
     await refresh();
+    await _syncBackgroundSchedule();
   }
 
   Future<void> refresh() async {
@@ -177,13 +286,22 @@ class OfflineUploads extends ChangeNotifier {
   }
 
   Future<bool> isOnline() async {
-    if (debugOnlineCheck != null) return debugOnlineCheck!();
-    try {
-      final results = await Connectivity().checkConnectivity();
-      return results.any((r) => r != ConnectivityResult.none);
-    } catch (_) {
-      return true; // Unknown: try the normal send.
+    bool online;
+    if (debugOnlineCheck != null) {
+      online = await debugOnlineCheck!();
+    } else {
+      try {
+        final results = await Connectivity().checkConnectivity();
+        online = results.any((r) => r != ConnectivityResult.none);
+      } catch (_) {
+        online = true; // Unknown: try the normal send.
+      }
     }
+    if (_online != online) {
+      _online = online;
+      notifyListeners();
+    }
+    return online;
   }
 
   Future<Directory> _storageRoot() async {
@@ -204,9 +322,15 @@ class OfflineUploads extends ChangeNotifier {
     required String title,
     required Future<T> Function() send,
     required Future<List<OfflineStep>> Function() steps,
+    Map<String, String>? nav,
   }) async {
     if (!await isOnline()) {
-      final groupId = await enqueue(kind: kind, title: title, steps: await steps());
+      final groupId = await enqueue(
+        kind: kind,
+        title: title,
+        steps: await steps(),
+        nav: nav,
+      );
       throw OfflineUploadQueued(groupId, largeFile: _lastEnqueueLarge);
     }
     try {
@@ -215,8 +339,12 @@ class OfflineUploads extends ChangeNotifier {
       rethrow;
     } catch (e) {
       if (isConnectionError(e)) {
-        final groupId =
-            await enqueue(kind: kind, title: title, steps: await steps());
+        final groupId = await enqueue(
+          kind: kind,
+          title: title,
+          steps: await steps(),
+          nav: nav,
+        );
         throw OfflineUploadQueued(groupId, largeFile: _lastEnqueueLarge);
       }
       rethrow;
@@ -233,6 +361,7 @@ class OfflineUploads extends ChangeNotifier {
     required String kind,
     required String title,
     required List<OfflineStep> steps,
+    Map<String, String>? nav,
   }) async {
     final creds = await _readCredentials();
     final groupId = newOfflineId();
@@ -274,6 +403,12 @@ class OfflineUploads extends ChangeNotifier {
       if (step.clientIdField != null && (step.clientId ?? '').isEmpty) {
         step.clientId = newOfflineId();
       }
+      final stepNav = <String, String>{
+        if (i == 0 && nav != null)
+          for (final e in nav.entries)
+            if (e.value.trim().isNotEmpty) e.key: e.value.trim(),
+        ...step.nav,
+      };
       records.add(OfflineStepRecord(
         id: '${groupId}_$i',
         groupId: groupId,
@@ -281,7 +416,7 @@ class OfflineUploads extends ChangeNotifier {
         userId: creds.userId,
         kind: kind,
         title: title,
-        step: step.copyWithFiles(copied),
+        step: step.copyWithFiles(copied, navOverride: stepNav),
         status: OfflineStepStatus.waiting,
         attempts: 0,
         createdAt: now,
@@ -300,7 +435,10 @@ class OfflineUploads extends ChangeNotifier {
     }
     await _activeStore.insertSteps(records);
     await refresh();
-    unawaited(kick(force: true));
+    await _syncBackgroundSchedule();
+    if (await isOnline()) {
+      unawaited(kick(force: true));
+    }
     return groupId;
   }
 
@@ -338,6 +476,7 @@ class OfflineUploads extends ChangeNotifier {
       }
     }
     await refresh();
+    await _syncBackgroundSchedule();
     await kick(force: true);
   }
 
@@ -367,6 +506,7 @@ class OfflineUploads extends ChangeNotifier {
       }
     }
     await refresh();
+    await _syncBackgroundSchedule();
   }
 
   /// User removed a failed/waiting group (deletes its saved copies).
@@ -383,16 +523,32 @@ class OfflineUploads extends ChangeNotifier {
     }
     await _activeStore.deleteGroup(groupId);
     await refresh();
+    await _syncBackgroundSchedule();
   }
 
   Future<OfflineHttpResponse> _send(OfflineHttpRequest req) async {
     final client = debugHttpClient != null ? debugHttpClient!() : http.Client();
     try {
       final uri = Uri.parse(req.url);
+      Map<String, String> headers = req.headers;
+      final hasCookie = headers.keys.any((k) => k.toLowerCase() == 'cookie');
+      if (!hasCookie && uri.host.toLowerCase().endsWith('buildahome.in')) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final cookie = (prefs.getString('erp_session_cookie') ??
+                  prefs.getString('client_portal_session_cookie') ??
+                  '')
+              .trim();
+          if (cookie.isNotEmpty) {
+            headers = {...headers, 'Cookie': cookie};
+          }
+        } catch (_) {}
+      }
       http.Response response;
       if (req.encoding == 'multipart') {
         final request = http.MultipartRequest(req.method, uri);
-        request.headers.addAll(req.headers);
+        request.followRedirects = false;
+        request.headers.addAll(headers);
         request.fields.addAll(req.fields);
         for (final f in req.files) {
           MediaType? type;
@@ -415,20 +571,20 @@ class OfflineUploads extends ChangeNotifier {
         final method = req.method.toUpperCase();
         if (method == 'PATCH') {
           response = await client
-              .patch(uri, headers: req.headers, body: encoded)
+              .patch(uri, headers: headers, body: encoded)
               .timeout(req.timeout);
         } else if (method == 'PUT') {
           response = await client
-              .put(uri, headers: req.headers, body: encoded)
+              .put(uri, headers: headers, body: encoded)
               .timeout(req.timeout);
         } else {
           response = await client
-              .post(uri, headers: req.headers, body: encoded)
+              .post(uri, headers: headers, body: encoded)
               .timeout(req.timeout);
         }
       } else {
         response = await client
-            .post(uri, headers: req.headers, body: req.fields)
+            .post(uri, headers: headers, body: req.fields)
             .timeout(req.timeout);
       }
       return OfflineHttpResponse(response.statusCode, response.body);

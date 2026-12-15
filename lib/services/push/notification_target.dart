@@ -79,13 +79,13 @@ class NotificationTarget {
 
     final screen = (_firstString(notification, const [
               'screen',
-              'open_tab',
               'native_screen',
               'wf_native_screen',
               'redirect_page',
               'type',
               'category',
               'notification_type',
+              'open_tab',
             ]) ??
             '')
         .toLowerCase()
@@ -136,6 +136,7 @@ class NotificationTarget {
             .toLowerCase();
 
     final explicitChat = screen == 'chat' ||
+        screen == 'chatbox' ||
         screen == 'message' ||
         screen.contains('chat_message') ||
         screen == 'conversation';
@@ -159,7 +160,20 @@ class NotificationTarget {
 
     final explicitProject = screen == 'project' ||
         screen == 'projects' ||
-        screen == 'project_home';
+        screen == 'project_home' ||
+        screen == 'view_project' ||
+        screen == 'sales_sop_details' ||
+        screen == 'document' ||
+        screen == 'documents' ||
+        screen == 'document_upload' ||
+        screen == 'drawing' ||
+        screen == 'drawings' ||
+        screen == 'drawing_upload' ||
+        screen == 'work_order' ||
+        screen == 'work_orders' ||
+        screen == 'doc' ||
+        screen == 'checklist' ||
+        screen == 'material';
     if (explicitProject) {
       if (projectId == null) {
         return const NotificationTarget(
@@ -209,7 +223,11 @@ class NotificationTarget {
         screen.contains('upload_proof') ||
         blob.contains('upload proof') ||
         blob.contains('payment proof')) {
-      return const NotificationTarget(kind: NotificationKind.paymentProof);
+      return NotificationTarget(
+        kind: NotificationKind.paymentProof,
+        projectId: projectId,
+        projectName: projectName,
+      );
     }
 
     final explicitPayment = screen == 'payment' ||

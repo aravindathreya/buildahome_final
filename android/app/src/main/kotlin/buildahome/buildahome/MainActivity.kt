@@ -35,6 +35,16 @@ class MainActivity: FlutterActivity() {
     super.onCreate(savedInstanceState)
   }
 
+  override fun onStart() {
+    super.onStart()
+    OfflineUploadBackgroundState.isForegroundActive = true
+  }
+
+  override fun onStop() {
+    OfflineUploadBackgroundState.isForegroundActive = false
+    super.onStop()
+  }
+
   override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
     GeneratedPluginRegistrant.registerWith(flutterEngine)
     MethodChannel(
@@ -59,6 +69,25 @@ class MainActivity: FlutterActivity() {
             val opened = openAppDetailsSettings()
             result.success(opened)
           }
+        }
+        else -> result.notImplemented()
+      }
+    }
+    MethodChannel(
+      flutterEngine.dartExecutor.binaryMessenger,
+      "buildahome/offline_upload_bg"
+    ).setMethodCallHandler { call, result ->
+      when (call.method) {
+        "schedule" -> {
+          OfflineUploadScheduler.schedule(applicationContext)
+          result.success(true)
+        }
+        "cancel" -> {
+          OfflineUploadScheduler.cancel(applicationContext)
+          result.success(true)
+        }
+        "isBackgroundRunning" -> {
+          result.success(OfflineUploadBackgroundState.isBackgroundWorkerRunning)
         }
         else -> result.notImplemented()
       }

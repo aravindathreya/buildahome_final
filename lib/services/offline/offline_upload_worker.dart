@@ -77,6 +77,7 @@ class OfflineUploadWorker {
     required this.fileExists,
     this.onChanged,
     this.onGroupUploaded,
+    this.onLog,
     DateTime Function()? clock,
     this.maxServerErrorAttempts = 8,
     this.uploadedKeep = const Duration(hours: 24),
@@ -88,6 +89,7 @@ class OfflineUploadWorker {
   final Future<bool> Function(String path) fileExists;
   final void Function()? onChanged;
   final Future<void> Function(OfflineGroup group)? onGroupUploaded;
+  final void Function(String message)? onLog;
   final DateTime Function() _clock;
   final int maxServerErrorAttempts;
   final Duration uploadedKeep;
@@ -125,7 +127,10 @@ class OfflineUploadWorker {
 
   Future<void> _pass({required bool force}) async {
     final creds = await credentials();
-    if (!creds.signedIn) return; // Logged out: keep everything, send nothing.
+    if (!creds.signedIn) {
+      onLog?.call('skip pass: user signed out');
+      return; // Logged out: keep everything, send nothing.
+    }
     final all = await store.allSteps();
     final groups = groupOfflineSteps(all);
     for (final group in groups) {
@@ -146,7 +151,10 @@ class OfflineUploadWorker {
       final pending = group.steps
           .where((s) => s.status != OfflineStepStatus.uploaded)
           .toList();
-      if (!force && pending.any((s) => s.nextAttemptAt > _now())) continue;
+      if (!force && pending.any((s) => s.nextAttemptAt > _now())) {
+        onLog?.call('backoff waiting for group ${group.groupId} (${group.kind})');
+        continue;
+      }
 
       var stopAll = false;
       for (final step in pending) {
@@ -160,6 +168,7 @@ class OfflineUploadWorker {
         step.updatedAt = _now();
         switch (outcome.outcome) {
           case _Outcome.ok:
+            onLog?.call('uploaded ${group.kind} step ${step.stepIndex}');
             step.status = OfflineStepStatus.uploaded;
             step.result = outcome.result;
             step.lastError = null;
@@ -168,14 +177,17 @@ class OfflineUploadWorker {
             onChanged?.call();
             break;
           case _Outcome.network:
+            final wait = backoff(step.attempts);
+            onLog?.call('network retry ${group.kind} step ${step.stepIndex} in ${wait.inSeconds}s: ${outcome.reason ?? ""}');
             step.status = OfflineStepStatus.waiting;
             step.lastError = null;
-            step.nextAttemptAt = _now() + backoff(step.attempts).inMilliseconds;
+            step.nextAttemptAt = _now() + wait.inMilliseconds;
             await store.updateStep(step);
             onChanged?.call();
             stopAll = true; // Still offline: don't hammer the rest.
             break;
           case _Outcome.auth:
+            onLog?.call('auth pause ${group.kind} step ${step.stepIndex}: ${outcome.reason ?? ""}');
             step.status = OfflineStepStatus.waiting;
             step.lastError = kOfflinePausedLogin;
             step.nextAttemptAt = 0;
@@ -184,6 +196,7 @@ class OfflineUploadWorker {
             stopAll = true;
             break;
           case _Outcome.rejected:
+            onLog?.call('rejected ${group.kind} step ${step.stepIndex}: ${outcome.reason ?? ""}');
             step.status = OfflineStepStatus.failed;
             step.lastError = outcome.reason ?? 'The server rejected this upload.';
             await store.updateStep(step);
@@ -191,6 +204,7 @@ class OfflineUploadWorker {
             stopAll = false;
             break;
           case _Outcome.missingFile:
+            onLog?.call('missing file ${group.kind} step ${step.stepIndex}');
             step.status = OfflineStepStatus.failed;
             step.lastError = 'The saved file is no longer on this phone.';
             await store.updateStep(step);
@@ -264,6 +278,7 @@ class OfflineUploadWorker {
     }
 
     OfflineHttpResponse response;
+    onLog?.call('sending ${step.method} ${_redactUrl(url)} (${step.encoding})');
     try {
       response = await transport(OfflineHttpRequest(
         encoding: step.encoding,
@@ -285,15 +300,16 @@ class OfflineUploadWorker {
       ));
     } catch (e) {
       if (e.toString().contains('SessionInvalidated')) {
-        return _StepOutcome(_Outcome.auth);
+        return _StepOutcome(_Outcome.auth, reason: e.toString());
       }
-      return _StepOutcome(_Outcome.network);
+      return _StepOutcome(_Outcome.network, reason: e.toString());
     }
 
     final code = response.statusCode;
     final body = response.body;
+    onLog?.call('response $code for ${_redactUrl(url)}');
     if (code == 401 || _looksLikeLoginPage(code, body)) {
-      return _StepOutcome(_Outcome.auth);
+      return _StepOutcome(_Outcome.auth, reason: 'HTTP $code');
     }
     if (code == 408 || code == 429 || code >= 500) {
       if (record.attempts + 1 >= maxServerErrorAttempts) {
@@ -302,7 +318,7 @@ class OfflineUploadWorker {
           reason: 'The server could not save this (error $code). Tap retry.',
         );
       }
-      return _StepOutcome(_Outcome.network);
+      return _StepOutcome(_Outcome.network, reason: 'HTTP $code');
     }
     final verdict = evaluateSuccess(step.success, code, body);
     if (!verdict.ok) {
@@ -319,6 +335,10 @@ class OfflineUploadWorker {
       'filenames': [for (final f in step.files) f.filename ?? _basename(f.path)],
     });
   }
+}
+
+String _redactUrl(String raw) {
+  return raw.replaceAll(RegExp(r'api_token=[^&]+'), 'api_token=***');
 }
 
 String _basename(String path) {

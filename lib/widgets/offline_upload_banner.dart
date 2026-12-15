@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../app_navigator.dart';
+import '../services/offline/offline_upload_navigator.dart';
 import '../services/offline/offline_upload_queue.dart';
 
 /// Small floating status pill for queued uploads. Hidden when the queue is
@@ -78,16 +79,29 @@ class _OfflinePill extends StatelessWidget {
       color = const Color(0xFF1F4E79);
       icon = Icons.cloud_upload_outlined;
     } else if (waiting > 0) {
-      text = q.online
-          ? '${waiting} waiting to upload'
-          : '${waiting} waiting for network';
-      color = const Color(0xFF8A5A00);
-      icon = q.online ? Icons.schedule : Icons.wifi_off_rounded;
+      final waitingGroups =
+          groups.where((g) => g.status == OfflineStepStatus.waiting);
+      final pausedLogin = waitingGroups.every((g) => g.pausedForLogin);
+      if (pausedLogin) {
+        text = 'Sign in to resume uploads';
+        color = const Color(0xFF8A5A00);
+        icon = Icons.lock_outline;
+      } else {
+        text = q.online
+            ? '${waiting} waiting to upload'
+            : '${waiting} waiting for network';
+        color = const Color(0xFF8A5A00);
+        icon = q.online ? Icons.schedule : Icons.wifi_off_rounded;
+      }
     } else {
       text = '${uploaded} uploaded';
       color = const Color(0xFF1E7B34);
       icon = Icons.cloud_done_outlined;
     }
+    final singleNavigable = groups.length == 1 &&
+        OfflineUploadNavigator.resolve(groups.single).isValid;
+    final showUploadedClose =
+        failed == 0 && uploading == 0 && waiting == 0 && uploaded > 0;
     return Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
@@ -101,14 +115,18 @@ class _OfflinePill extends StatelessWidget {
             children: [
               InkWell(
                 borderRadius: BorderRadius.circular(20),
-                onTap: () => showOfflineUploadsSheet(context),
+                onTap: () {
+                  if (singleNavigable) {
+                    OfflineUploadNavigator.open(context, groups.single);
+                  } else {
+                    showOfflineUploadsSheet(context);
+                  }
+                },
                 child: Padding(
                   padding: EdgeInsets.fromLTRB(
                     14,
                     8,
-                    (failed == 0 && uploading == 0 && waiting == 0 && uploaded > 0)
-                        ? 6
-                        : 14,
+                    (showUploadedClose || singleNavigable) ? 6 : 14,
                     8,
                   ),
                   child: Row(
@@ -129,7 +147,29 @@ class _OfflinePill extends StatelessWidget {
                   ),
                 ),
               ),
-              if (failed == 0 && uploading == 0 && waiting == 0 && uploaded > 0)
+              if (singleNavigable)
+                InkWell(
+                  borderRadius: BorderRadius.circular(20),
+                  onTap: () => showOfflineUploadsSheet(context),
+                  child: Semantics(
+                    label: 'View upload queue',
+                    button: true,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        4,
+                        8,
+                        showUploadedClose ? 4 : 10,
+                        8,
+                      ),
+                      child: const Icon(
+                        Icons.list_rounded,
+                        size: 16,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              if (showUploadedClose)
                 InkWell(
                   borderRadius: BorderRadius.circular(20),
                   onTap: () => OfflineUploads.instance.clearUploaded(),
@@ -188,17 +228,28 @@ Future<void> showOfflineUploadsSheet(BuildContext context) {
                         final g = groups[index];
                         final label = offlineGroupStatusLabel(g, online: online);
                         final failed = g.status == OfflineStepStatus.failed;
+                        final isUploaded =
+                            g.status == OfflineStepStatus.uploaded;
+                        final canOpen =
+                            OfflineUploadNavigator.resolve(g).isValid;
                         final reason = g.lastError == kOfflinePausedLogin
                             ? null
                             : g.lastError;
+                        final statusColor = failed
+                            ? const Color(0xFFB3261E)
+                            : isUploaded
+                                ? const Color(0xFF1E7B34)
+                                : g.status == OfflineStepStatus.uploading
+                                    ? const Color(0xFF1F4E79)
+                                    : const Color(0xFF8A5A00);
                         return ListTile(
                           leading: Icon(
                             failed
                                 ? Icons.error_outline
-                                : g.status == OfflineStepStatus.uploaded
+                                : isUploaded
                                     ? Icons.cloud_done_outlined
                                     : Icons.cloud_upload_outlined,
-                            color: failed ? const Color(0xFFB3261E) : null,
+                            color: statusColor,
                           ),
                           title: Text(g.title),
                           subtitle: Text(
@@ -206,16 +257,37 @@ Future<void> showOfflineUploadsSheet(BuildContext context) {
                                 ? '${label}\n${reason}'
                                 : label,
                           ),
-                          onTap: failed
-                              ? () => OfflineUploads.instance.retryGroup(g.groupId)
-                              : null,
-                          trailing: g.status == OfflineStepStatus.uploaded
-                              ? null
-                              : IconButton(
-                                  tooltip: 'Remove',
-                                  icon: const Icon(Icons.delete_outline),
-                                  onPressed: () => OfflineUploads.instance
-                                      .discardGroup(g.groupId),
+                          onTap: () {
+                            if (canOpen) {
+                              Navigator.of(sheetContext).pop();
+                              OfflineUploadNavigator.open(navContext, g);
+                            } else if (failed) {
+                              OfflineUploads.instance.retryGroup(g.groupId);
+                            } else if (g.status == OfflineStepStatus.waiting) {
+                              OfflineUploads.instance.kick(force: true);
+                            }
+                          },
+                          trailing: isUploaded
+                              ? (canOpen
+                                  ? const Icon(Icons.chevron_right)
+                                  : null)
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (failed)
+                                      IconButton(
+                                        tooltip: 'Retry',
+                                        icon: const Icon(Icons.refresh),
+                                        onPressed: () => OfflineUploads.instance
+                                            .retryGroup(g.groupId),
+                                      ),
+                                    IconButton(
+                                      tooltip: 'Remove',
+                                      icon: const Icon(Icons.delete_outline),
+                                      onPressed: () => OfflineUploads.instance
+                                          .discardGroup(g.groupId),
+                                    ),
+                                  ],
                                 ),
                         );
                       },
@@ -226,6 +298,12 @@ Future<void> showOfflineUploadsSheet(BuildContext context) {
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.end,
                       children: [
+                        if (groups.any((g) => g.status == OfflineStepStatus.waiting))
+                          TextButton(
+                            onPressed: () =>
+                                OfflineUploads.instance.kick(force: true),
+                            child: const Text('Upload now'),
+                          ),
                         if (groups.any((g) => g.status == OfflineStepStatus.uploaded))
                           TextButton(
                             onPressed: () => OfflineUploads.instance.clearUploaded(),

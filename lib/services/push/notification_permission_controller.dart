@@ -65,10 +65,11 @@ class NotificationPermissionController {
     WidgetsBinding.instance.addObserver(_resumeRefresher!);
   }
 
-  /// Asks for permission (on iOS so the Settings row exists) or opens this
-  /// app's notification settings directly on Android after disclosure.
+  /// Asks for system notification permission after disclosure; falls back to
+  /// app settings only if permanently denied or the dialog could not be shown.
   Future<void> enable() async {
     _listenForResume();
+    var showedSystemDialog = false;
     try {
       final status = await Permission.notification.status;
       if (NotificationPermissionPolicy.shouldRequestSystemDialog(
@@ -76,13 +77,13 @@ class NotificationPermissionController {
       )) {
         final accepted = await showPermissionDisclosure(
           PermissionDisclosure.notifications,
-          onAccepted: Platform.isAndroid ? openSettings : null,
         );
         if (!accepted) return;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        final presented = await _requestSystemDialog();
         if (Platform.isAndroid) {
-          return;
+          showedSystemDialog = presented;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 400));
       }
       if (Platform.isIOS) {
         await Permission.notification.request();
@@ -94,7 +95,7 @@ class NotificationPermissionController {
       }
     } catch (_) {}
     final enabled = await _notificationsEnabled();
-    if (!enabled) {
+    if (!enabled && !showedSystemDialog) {
       await openSettings();
     }
     await refresh();
@@ -141,7 +142,6 @@ class NotificationPermissionController {
       }
       final accepted = await showPermissionDisclosure(
         PermissionDisclosure.notifications,
-        onAccepted: Platform.isAndroid ? openSettings : null,
       );
       if (!accepted) {
         askedThisSession = true;
@@ -149,12 +149,7 @@ class NotificationPermissionController {
         return;
       }
 
-      if (Platform.isAndroid) {
-        askedThisSession = true;
-        _listenForResume();
-        return;
-      }
-
+      await Future<void>.delayed(const Duration(milliseconds: 200));
       final presented = await _requestSystemDialog();
       if (presented) {
         askedThisSession = true;

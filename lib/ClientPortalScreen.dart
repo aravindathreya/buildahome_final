@@ -6,6 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'app_theme.dart';
+import 'notifcations.dart';
+import 'services/notification_service.dart';
+import 'services/push/notification_permission_controller.dart';
+import 'services/push/push_notification_service.dart';
 import 'client_portal/client_portal_document_ui.dart';
 import 'client_portal/client_portal_hub.dart';
 import 'client_portal/client_portal_kyc_checklist.dart';
@@ -73,6 +77,13 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
     super.initState();
     if (widget.impersonatingClient) {
       _portal.beginClientImpersonation();
+    } else {
+      unawaited(NotificationService.instance.ensureHydrated());
+      unawaited(NotificationService.instance.sync());
+      unawaited(PushNotificationService.instance.markAppReady());
+      unawaited(
+        NotificationPermissionController.instance.promptOnClientHome(),
+      );
     }
     _searchCtrl.addListener(() {
       if (mounted) setState(() {});
@@ -428,6 +439,56 @@ class _ClientPortalScreenState extends State<ClientPortalScreen> {
               : 'Docs',
         ),
         actions: [
+          if (!widget.impersonatingClient)
+            ValueListenableBuilder<int>(
+              valueListenable: NotificationService.instance.unreadCountNotifier,
+              builder: (context, unread, _) {
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    IconButton(
+                      tooltip: 'Notifications',
+                      icon: const Icon(Icons.notifications_outlined),
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const Notifications(),
+                          ),
+                        );
+                      },
+                    ),
+                    if (unread > 0)
+                      Positioned(
+                        right: 6,
+                        top: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.redAccent,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          constraints: const BoxConstraints(
+                            minWidth: 16,
+                            minHeight: 16,
+                          ),
+                          child: Text(
+                            unread > 99 ? '99+' : '$unread',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
             onPressed: _loading ? null : _bootstrap,

@@ -42,7 +42,9 @@ import 'work_orders_screen.dart';
 import 'services/mobile_live_test_access.dart';
 import 'services/app_logout.dart';
 import 'widgets/notification_permission_banner.dart';
+import 'services/notification_service.dart';
 import 'services/push/notification_permission_controller.dart';
+import 'services/push/push_notification_service.dart';
 import 'services/data_provider.dart';
 import 'services/client_home_greeting.dart';
 import 'services/mobile_quick_actions.dart';
@@ -64,6 +66,9 @@ class LegacyClientHomeState extends State<LegacyClientHome> {
   void initState() {
     super.initState();
     _loadDisplayName();
+    unawaited(NotificationService.instance.ensureHydrated());
+    unawaited(NotificationService.instance.sync());
+    unawaited(PushNotificationService.instance.markAppReady());
     unawaited(
       NotificationPermissionController.instance.promptOnClientHome(),
     );
@@ -214,6 +219,59 @@ class LegacyClientHomeState extends State<LegacyClientHome> {
                           ),
                         ],
                       ),
+                    ),
+                    ValueListenableBuilder<int>(
+                      valueListenable:
+                          NotificationService.instance.unreadCountNotifier,
+                      builder: (context, unread, _) {
+                        return Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            IconButton(
+                              tooltip: 'Notifications',
+                              icon: const Icon(
+                                Icons.notifications_outlined,
+                                color: Colors.white,
+                              ),
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => const Notifications(),
+                                  ),
+                                );
+                              },
+                            ),
+                            if (unread > 0)
+                              Positioned(
+                                right: 6,
+                                top: 6,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.redAccent,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  constraints: const BoxConstraints(
+                                    minWidth: 16,
+                                    minHeight: 16,
+                                  ),
+                                  child: Text(
+                                    unread > 99 ? '99+' : '$unread',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        );
+                      },
                     ),
                     _LegacyLogoutButton(),
                   ],

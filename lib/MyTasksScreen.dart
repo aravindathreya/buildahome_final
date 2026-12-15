@@ -1794,6 +1794,21 @@ class MyTasksScreen extends StatefulWidget {
   State<MyTasksScreen> createState() => _MyTasksScreenState();
 }
 
+bool _matchesFocusTask(Map task, String focusId) {
+  final wanted = focusId.trim();
+  if (wanted.isEmpty) return false;
+  for (final key in const [
+    'id',
+    'task_id',
+    'workflow_item_run_id',
+    'item_run_id',
+  ]) {
+    final val = task[key]?.toString().trim() ?? '';
+    if (val.isNotEmpty && val == wanted) return true;
+  }
+  return false;
+}
+
 class _MyTasksScreenState extends State<MyTasksScreen>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
@@ -1875,7 +1890,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
     var initialIndex = widget.initialTabIndex.clamp(0, 1);
     if (focusId.isNotEmpty) {
       final focusedTask = widget.tasks.whereType<Map>().cast<Map>().firstWhere(
-            (task) => task['id']?.toString() == focusId,
+            (task) => _matchesFocusTask(task, focusId),
             orElse: () => <String, dynamic>{},
           );
       if (focusedTask.isNotEmpty) {
@@ -3150,14 +3165,26 @@ class _TaskList extends StatelessWidget {
       );
     }
 
+    final focusId = focusTaskId?.toString().trim() ?? '';
+    final orderedTasks = List<dynamic>.from(tasks);
+    if (focusId.isNotEmpty) {
+      final matchIdx = orderedTasks.indexWhere(
+        (t) => t is Map && _matchesFocusTask(t, focusId),
+      );
+      if (matchIdx > 0) {
+        final matched = orderedTasks.removeAt(matchIdx);
+        orderedTasks.insert(0, matched);
+      }
+    }
+
     return ListView.builder(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(18, 4, 18, 28),
       cacheExtent: 420,
       addAutomaticKeepAlives: false,
-      itemCount: tasks.length + 1,
+      itemCount: orderedTasks.length + 1,
       itemBuilder: (context, index) {
-        if (index == tasks.length) {
+        if (index == orderedTasks.length) {
           return TaskHelpBanner(
             onChat: () {
               Navigator.push(
@@ -3167,8 +3194,7 @@ class _TaskList extends StatelessWidget {
             },
           );
         }
-        final task = tasks[index];
-        final focusId = focusTaskId?.toString().trim() ?? '';
+        final task = orderedTasks[index];
         return RepaintBoundary(
           child: _TaskCard(
             task: task,
@@ -3177,8 +3203,9 @@ class _TaskList extends StatelessWidget {
             onWorkflowTaskFinished: onWorkflowTaskFinished,
             onClearOutstandingPaymentClosed: onClearOutstandingPaymentClosed,
             showWorkflowActions: showWorkflowActions,
-            isSelected:
-                focusId.isNotEmpty && task['id']?.toString() == focusId,
+            isSelected: focusId.isNotEmpty &&
+                task is Map &&
+                _matchesFocusTask(task, focusId),
           ),
         );
       },
@@ -15291,10 +15318,24 @@ Future<_SelectedUploadFile?> _recordWorkflowVideoFile({
     }
     final clientId = newOfflineId();
     request.fields['client_upload_id'] = clientId;
+    final nav = <String, String>{};
+    void putNav(String key, dynamic val) {
+      final s = (val ?? '').toString().trim();
+      if (s.isNotEmpty && s.toLowerCase() != 'null' && !nav.containsKey(key)) {
+        nav[key] = s;
+      }
+    }
+    putNav('task_id', task?['id'] ?? task?['task_id']);
+    putNav('item_run_id',
+        task?['workflow_item_run_id'] ?? task?['item_run_id'] ?? request.fields['item_run_id']);
+    putNav('project_id', task?['project_id'] ?? request.fields['project_id']);
+    putNav('project_name', task?['project_name'] ?? task?['client_name']);
+
     Future<void> queue() async {
       await OfflineUploads.instance.enqueue(
         kind: 'workflow_upload',
         title: title,
+        nav: nav,
         steps: [
           offlineMultipartStep(
             request,

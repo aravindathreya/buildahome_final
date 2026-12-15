@@ -15,6 +15,7 @@ import 'services/screen_capture_policy.dart';
 import 'services/session_manager.dart';
 import 'services/theme_service.dart';
 import 'widgets/theme_tree_refresher.dart';
+import 'services/offline/offline_upload_background.dart';
 import 'services/offline/offline_upload_queue.dart';
 import 'widgets/offline_upload_banner.dart';
 
@@ -22,6 +23,11 @@ export 'app_navigator.dart';
 
 final UserDashboardNavigatorObserver globalNavigatorObserver =
     UserDashboardNavigatorObserver();
+
+@pragma('vm:entry-point')
+Future<void> offlineUploadBackgroundMain() async {
+  await runOfflineUploadBackgroundEntrypoint();
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -72,6 +78,8 @@ class _AppState extends State<App> with WidgetsBindingObserver {
       unawaited(NotificationPermissionController.instance.promptOnAppOpen());
       NotificationPermissionController.instance.refresh();
       OfflineUploads.instance.onAppResumed();
+    } else if (state == AppLifecycleState.paused) {
+      OfflineUploads.instance.onAppPaused();
     }
   }
 

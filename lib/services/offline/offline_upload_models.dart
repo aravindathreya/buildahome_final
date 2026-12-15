@@ -83,10 +83,12 @@ class OfflineStep {
     this.clientId,
     this.timeoutSeconds = 120,
     this.label,
+    Map<String, String>? nav,
   })  : fields = fields ?? <String, String>{},
         headers = headers ?? <String, String>{},
         files = files ?? <OfflineFilePart>[],
-        sourcePaths = sourcePaths ?? <String>[];
+        sourcePaths = sourcePaths ?? <String>[],
+        nav = nav ?? <String, String>{};
 
   /// multipart | form | json
   final String encoding;
@@ -114,6 +116,9 @@ class OfflineStep {
   final int timeoutSeconds;
   final String? label;
 
+  /// Optional screen/task/project metadata for tap-to-open navigation.
+  final Map<String, String> nav;
+
   Map<String, dynamic> toJson() => {
         'encoding': encoding,
         'method': method,
@@ -128,6 +133,7 @@ class OfflineStep {
         if (clientId != null) 'client_id': clientId,
         'timeout_seconds': timeoutSeconds,
         if (label != null) 'label': label,
+        if (nav.isNotEmpty) 'nav': nav,
       };
 
   factory OfflineStep.fromJson(Map<String, dynamic> json) => OfflineStep(
@@ -151,9 +157,14 @@ class OfflineStep {
             ? (json['timeout_seconds'] as num).toInt()
             : 120,
         label: json['label']?.toString(),
+        nav: _stringMap(json['nav']),
       );
 
-  OfflineStep copyWithFiles(List<OfflineFilePart> newFiles) => OfflineStep(
+  OfflineStep copyWithFiles(
+    List<OfflineFilePart> newFiles, {
+    Map<String, String>? navOverride,
+  }) =>
+      OfflineStep(
         encoding: encoding,
         method: method,
         url: url,
@@ -167,6 +178,7 @@ class OfflineStep {
         clientId: clientId,
         timeoutSeconds: timeoutSeconds,
         label: label,
+        nav: navOverride ?? Map<String, String>.from(nav),
       );
 }
 
@@ -308,6 +320,19 @@ class OfflineGroup {
         for (final s in steps)
           for (final f in s.step.files) f.path,
       ];
+
+  Map<String, String> get nav {
+    final merged = <String, String>{};
+    for (final s in steps) {
+      for (final e in s.step.nav.entries) {
+        final v = e.value.trim();
+        if (v.isNotEmpty && (merged[e.key] ?? '').isEmpty) {
+          merged[e.key] = v;
+        }
+      }
+    }
+    return merged;
+  }
 }
 
 const String kOfflinePausedLogin = '__paused_login__';

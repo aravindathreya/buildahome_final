@@ -420,9 +420,24 @@ class MultiMaterialSiteProofService {
         request.fields['user_id'] = auth.userId;
       }
       request.fields.addAll(fields);
+      final nav = <String, String>{};
+      void putNav(String key, String? val) {
+        final s = (val ?? '').trim();
+        if (s.isNotEmpty && s.toLowerCase() != 'null' && !nav.containsKey(key)) {
+          nav[key] = s;
+        }
+      }
+      putNav('task_id', fields['task_id']);
+      putNav('item_run_id',
+          fields['item_run_id'] ?? fields['workflow_item_run_id']);
+      final runMatch = RegExp(r'item-runs/(\d+)').firstMatch(pathSuffix);
+      if (runMatch != null) putNav('item_run_id', runMatch.group(1));
+      putNav('project_id', fields['project_id']);
+
       await OfflineUploads.instance.enqueue(
         kind: 'multi_material_site_proof',
         title: 'Site proof upload',
+        nav: nav,
         steps: [
           offlineMultipartStep(
             request,

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:buildAhome/notifcations.dart';
 import 'package:buildAhome/services/notification_service.dart';
 import 'package:buildAhome/services/push/alert_push.dart';
 import 'package:buildAhome/services/push/chat_push_grouper.dart';
@@ -530,6 +531,69 @@ void main() {
       visible.value = false;
       await tester.pump();
       expect(find.textContaining('Notifications are disabled'), findsNothing);
+    });
+  });
+
+  group('notification parsing and routing fixes', () {
+    test('parseNotificationTimestamp anchors yearless dates to current year with Dec-Jan rollover', () {
+      final decNow = DateTime(2026, 12, 15, 13, 0);
+      final parsedCurrent = parseNotificationTimestamp(
+        'Tuesday 15 December 12:30',
+        now: decNow,
+      );
+      expect(parsedCurrent, isNotNull);
+      expect(parsedCurrent!.year, 2026);
+      expect(parsedCurrent.month, 12);
+      expect(parsedCurrent.day, 15);
+      expect(parsedCurrent.hour, 12);
+      expect(parsedCurrent.minute, 30);
+
+      final janNow = DateTime(2027, 1, 2, 10, 0);
+      final parsedRollover = parseNotificationTimestamp(
+        'Wednesday 30 December 10:00',
+        now: janNow,
+      );
+      expect(parsedRollover, isNotNull);
+      expect(parsedRollover!.year, 2026);
+      expect(parsedRollover.month, 12);
+      expect(parsedRollover.day, 30);
+    });
+
+    test('drawing_upload, document_upload, payment_proof and chat mention route properly', () {
+      final drawing = NotificationTarget.resolve({
+        'type': 'drawing_upload',
+        'open_tab': 'documents',
+        'project_id': '15',
+        'project_name': 'Oakwood',
+      });
+      expect(drawing.kind, NotificationKind.project);
+      expect(drawing.projectId, '15');
+
+      final document = NotificationTarget.resolve({
+        'type': 'document_upload',
+        'project_id': '22',
+      });
+      expect(document.kind, NotificationKind.project);
+      expect(document.projectId, '22');
+
+      final proof = NotificationTarget.resolve({
+        'type': 'payment_proof',
+        'project_id': '33',
+        'project_name': 'Villa',
+      });
+      expect(proof.kind, NotificationKind.paymentProof);
+      expect(proof.projectId, '33');
+      expect(proof.projectName, 'Villa');
+
+      final mention = NotificationTarget.resolve({
+        'type': 'chat',
+        'native_screen': 'chatbox',
+        'conversation_id': '99',
+        'open_tab': 'documents',
+        'title': 'Mentioned in chat',
+      });
+      expect(mention.kind, NotificationKind.chat);
+      expect(mention.conversationId, '99');
     });
   });
 }

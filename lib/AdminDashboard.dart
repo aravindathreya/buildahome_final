@@ -26,6 +26,7 @@ import 'services/app_logout.dart';
 import 'services/data_provider.dart';
 import 'services/notification_service.dart';
 import 'services/push/notification_permission_controller.dart';
+import 'services/push/push_notification_service.dart';
 import 'widgets/notification_permission_banner.dart';
 import 'services/profile_picture_service.dart';
 import 'services/project_open_timing.dart';
@@ -202,6 +203,7 @@ class _AdminDashboardState extends State<AdminDashboard>
     }
     if (aborted()) return;
 
+    unawaited(PushNotificationService.instance.markAppReady());
     try {
       await NotificationPermissionController.instance.promptOnAppOpen();
     } catch (e) {
