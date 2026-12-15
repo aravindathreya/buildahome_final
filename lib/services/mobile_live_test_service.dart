@@ -8,6 +8,9 @@ import '../models/mobile_live_test.dart';
 import 'mobile_live_test_access.dart';
 import 'mobile_live_test_storage.dart';
 import 'session_manager.dart';
+import 'offline/offline_upload_queue.dart';
+import 'offline/offline_upload_steps.dart';
+import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 
 class MobileLiveTestAuthParams {
   final String userId;
@@ -453,7 +456,44 @@ class MobileLiveTestService {
       );
     }
 
-    final streamed = await _sendMultipart(() => _client.send(request));
+    // BIL-77: queue file uploads when there is no network.
+    final bil77ClientId = newOfflineId();
+    final bil77CanQueue = files.isNotEmpty;
+    if (bil77CanQueue) request.fields['client_upload_id'] = bil77ClientId;
+    Future<void> bil77Queue() async {
+      await OfflineUploads.instance.enqueue(
+        kind: 'live_test_upload',
+        title: 'Test Mode upload',
+        steps: [
+          offlineMultipartStep(
+            request,
+            [
+              for (final part in files)
+                OfflineFileSource(part.filePath,
+                    field: part.fieldName, filename: part.filename),
+            ],
+            success: '2xx_not_false',
+            userId: auth.userId,
+            timeoutSeconds: 300,
+          )..clientId = bil77ClientId,
+        ],
+      );
+      throw const OfflineUploadQueued('live_test');
+    }
+    if (bil77CanQueue && !await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+    }
+    final http.StreamedResponse streamed;
+    try {
+      streamed = await _sendMultipart(() => _client.send(request));
+    } catch (e) {
+      if (bil77CanQueue &&
+          (offlineIsNetworkFailure(e) ||
+              e.toString().contains('NetworkUnavailable'))) {
+        await bil77Queue();
+      }
+      rethrow;
+    }
     final response = await http.Response.fromStream(streamed);
     final body = _decode(response.body);
     await _maybeInvalidateUserSession(response.statusCode, body);

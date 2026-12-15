@@ -12,6 +12,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 
 import 'app_theme.dart';
 import 'user_facing_error.dart';
+import 'services/offline/offline_upload_queue.dart';
 import 'services/camera_capture_recovery.dart';
 import 'services/camera_permission.dart';
 import 'AddDailyUpdate.dart'; // For FullScreenImage
@@ -355,6 +356,7 @@ class _TestReportsScreenState extends State<TestReportsScreen> with SingleTicker
       _submitting = true;
     });
 
+    _bil77Queued = false;
     try {
       if (selectedPictureFilePaths.isEmpty) {
         await _submitSingleReport(createdBy, comment, null);
@@ -364,7 +366,7 @@ class _TestReportsScreenState extends State<TestReportsScreen> with SingleTicker
         }
       }
 
-      _showSnackBar('Test report(s) created successfully.');
+      _showSnackBar(_bil77Queued ? offlineQueuedMessage : 'Test report(s) created successfully.');
       setState(() {
         _commentController.clear();
         selectedPictures.clear();
@@ -382,12 +384,53 @@ class _TestReportsScreenState extends State<TestReportsScreen> with SingleTicker
     }
   }
 
+  bool _bil77Queued = false;
+
   Future<void> _submitSingleReport(String createdBy, String comment, String? filePath) async {
     http.Response response;
     
+    final bil77Id = newOfflineId();
+    Future<void> bil77Queue() async {
+      await OfflineUploads.instance.enqueue(
+        kind: 'test_report',
+        title: 'Test report',
+        steps: [
+          OfflineStep(
+            encoding: filePath != null ? 'multipart' : 'json',
+            url: 'https://office1.buildahome.in/api/test_reports',
+            headers: filePath != null ? const {} : {'Content-Type': 'application/json'},
+            fields: {
+              'created_by_user_id': (int.tryParse(createdBy) ?? createdBy).toString(),
+              'project_id': _createProject['id'].toString(),
+              'comment': comment,
+            },
+            jsonBody: filePath != null
+                ? null
+                : {
+                    'created_by_user_id': int.tryParse(createdBy) ?? createdBy,
+                    'project_id': _createProject['id'],
+                    'comment': comment,
+                  },
+            files: [
+              if (filePath != null) OfflineFilePart(field: 'attachment', path: filePath),
+            ],
+            clientIdField: 'client_upload_id',
+            clientId: bil77Id,
+            clientIdIn: filePath != null ? 'field' : 'json',
+          ),
+        ],
+      );
+    }
+    if (!await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+      _bil77Queued = true;
+      return;
+    }
+    try {
     if (filePath != null) {
       final uri = Uri.parse('https://office1.buildahome.in/api/test_reports');
       final request = http.MultipartRequest('POST', uri);
+      request.fields['client_upload_id'] = bil77Id;
       
       request.fields['created_by_user_id'] = (int.tryParse(createdBy) ?? createdBy).toString();
       request.fields['project_id'] = _createProject['id'].toString();
@@ -405,8 +448,15 @@ class _TestReportsScreenState extends State<TestReportsScreen> with SingleTicker
           'created_by_user_id': int.tryParse(createdBy) ?? createdBy,
           'project_id': _createProject['id'],
           'comment': comment,
+          'client_upload_id': bil77Id,
         }),
       );
+    }
+    } catch (e) {
+      if (!isConnectionError(e)) rethrow;
+      await bil77Queue();
+      _bil77Queued = true;
+      return;
     }
     
     if (response.statusCode != 201 && response.statusCode != 200) {

@@ -101,15 +101,18 @@ int? _indexOfOngoingTimelineTask(List<Map<String, dynamic>> tasks) {
 class ProjectTimelineScreen extends StatefulWidget {
   final bool criticalOnly;
   final bool embedded;
+  final bool focusDelays;
 
   const ProjectTimelineScreen({
     super.key,
     this.embedded = false,
+    this.focusDelays = false,
   }) : criticalOnly = true;
 
   const ProjectTimelineScreen.fullSchedule({
     super.key,
     this.embedded = false,
+    this.focusDelays = false,
   }) : criticalOnly = false;
 
   /// Menu / dashboard entry — opens the swipeable situation shell.
@@ -131,9 +134,12 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
   final GlobalKey _ongoingKey = GlobalKey();
 
   List<Map<String, dynamic>> _tasks = [];
+  List<Map<String, dynamic>> _delays = [];
   int _pendingCount = 0;
   int _completedCount = 0;
   int _upcomingCount = 0;
+  int _delayCount = 0;
+  int _totalDelayDays = 0;
   int? _remainingDays;
   int? _ongoingIndex;
   bool _isLoading = true;
@@ -144,6 +150,8 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
   bool get _criticalOnly => widget.criticalOnly;
 
   bool get _mainCriticalOnly => _criticalOnly;
+
+  bool get _hasDelays => _delays.isNotEmpty || _totalDelayDays > 0;
 
   @override
   bool get wantKeepAlive => true;
@@ -202,6 +210,13 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
     _completedCount = tasks.where((t) => t['is_completed'] == true).length;
     _upcomingCount = tasks.where((t) => t['is_upcoming'] == true).length;
     _remainingDays = provider.clientRemainingDays;
+    _delays = List<Map<String, dynamic>>.from(provider.clientDelayHistory);
+    _delayCount = provider.clientDelayCount > 0
+        ? provider.clientDelayCount
+        : _delays.length;
+    _totalDelayDays = provider.clientTotalDelayDays > 0
+        ? provider.clientTotalDelayDays
+        : provider.clientDocDelayDays.round();
     _ongoingIndex = _indexOfOngoingTimelineTask(tasks);
   }
 
@@ -254,7 +269,12 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
   }
 
   void _scheduleAutoScroll() {
-    if (_didAutoScroll || _ongoingIndex == null || _tasks.isEmpty) return;
+    if (widget.focusDelays ||
+        _didAutoScroll ||
+        _ongoingIndex == null ||
+        _tasks.isEmpty) {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted || _didAutoScroll) return;
       // Wait for the ListView to attach its ScrollPosition.
@@ -326,7 +346,10 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
     // Card + separator estimate; refined below once the row is built.
     const estimatedItemExtent = 156.0;
     const separator = 12.0;
-    final rawTarget = index * (estimatedItemExtent + separator);
+    final headerOffset = (_remainingDays != null && !_isClient ? 210.0 : 100.0) +
+        (_hasDelays ? (170.0 + _delays.length * 80.0) : 0.0);
+    final rawTarget =
+        headerOffset + index * (estimatedItemExtent + separator);
     final target = rawTarget.clamp(0.0, position.maxScrollExtent);
 
     if (animated) {
@@ -381,6 +404,15 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) => _TimelineTaskDetailSheet(task: task),
+    );
+  }
+
+  void _openDelayDetail(Map<String, dynamic> delay) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) => _DelayDetailSheet(delay: delay),
     );
   }
 
@@ -454,50 +486,279 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
 
     if (_tasks.isEmpty) {
       final showHandover = _remainingDays != null && !_isClient;
-      if (!showHandover) return _buildEmptyTimelineState();
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TentativeHandoverCard(
-            remainingDays: _remainingDays!,
-            margin: const EdgeInsets.fromLTRB(18, 4, 18, 12),
-            compact: true,
-          ),
-          Expanded(child: _buildEmptyTimelineState()),
-        ],
+      if (!showHandover && !_hasDelays) return _buildEmptyTimelineState();
+      return RefreshIndicator(
+        color: AppTheme.getPrimaryColor(context),
+        onRefresh: () => _loadTimeline(showLoader: false),
+        child: ListView(
+          controller: _scrollController,
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.only(bottom: 32),
+          children: [
+            if (showHandover)
+              TentativeHandoverCard(
+                remainingDays: _remainingDays!,
+                margin: const EdgeInsets.fromLTRB(18, 4, 18, 12),
+                compact: true,
+              ),
+            if (_hasDelays) _buildDelaySection(),
+            _buildEmptyTimelineState(),
+          ],
+        ),
       );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildSummaryBanner(),
-        Expanded(
-          child: RefreshIndicator(
-            color: AppTheme.getPrimaryColor(context),
-            onRefresh: () => _loadTimeline(showLoader: false),
-            child: ListView.separated(
-              controller: _scrollController,
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(18, 8, 18, 88),
-              itemCount: _tasks.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 12),
-              itemBuilder: (context, index) {
-                final task = _tasks[index];
-                final isOngoing = index == _ongoingIndex;
-                return KeyedSubtree(
-                  key: isOngoing ? _ongoingKey : ValueKey('task_$index'),
-                  child: _TimelineTaskCard(
-                    task: task,
-                    highlight: isOngoing,
-                    onTap: () => _openTaskDetail(task),
+    final headerCount = _hasDelays ? 2 : 1;
+    return RefreshIndicator(
+      color: AppTheme.getPrimaryColor(context),
+      onRefresh: () => _loadTimeline(showLoader: false),
+      child: ListView.separated(
+        controller: _scrollController,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(0, 4, 0, 88),
+        itemCount: headerCount + _tasks.length,
+        separatorBuilder: (_, index) =>
+            SizedBox(height: index < headerCount ? 0 : 12),
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return _buildSummaryBanner();
+          }
+          if (_hasDelays && index == 1) {
+            return _buildDelaySection();
+          }
+          final taskIndex = index - headerCount;
+          final task = _tasks[taskIndex];
+          final isOngoing = taskIndex == _ongoingIndex;
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            child: KeyedSubtree(
+              key: isOngoing ? _ongoingKey : ValueKey('task_$taskIndex'),
+              child: _TimelineTaskCard(
+                task: task,
+                highlight: isOngoing,
+                onTap: () => _openTaskDetail(task),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildDelaySection() {
+    final dark = AppTheme.isDark;
+    const amberDarkMode = Color(0xFFFBBF24);
+    const amberLightMode = Color(0xFFB45309);
+    const amberBorder = Color(0xFFF59E0B);
+    final amberText = dark ? amberDarkMode : amberLightMode;
+    final delayWord = _delayCount == 1 ? 'Delay' : 'Delays';
+    final totalDayWord = _totalDelayDays == 1 ? 'day' : 'days';
+    final recordWord = _delays.length == 1 ? 'record' : 'records';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: dark
+                    ? const [Color(0xFF2D2116), Color(0xFF1F1918)]
+                    : const [Color(0xFFFFFBEB), Color(0xFFFEF3C7)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: amberBorder.withValues(alpha: dark ? 0.45 : 0.4),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      color: amberText,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Delay overview',
+                      style: TextStyle(
+                        color: _ink,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                IntrinsicHeight(
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _delayCount > 0
+                            ? Row(
+                                crossAxisAlignment: CrossAxisAlignment.baseline,
+                                textBaseline: TextBaseline.alphabetic,
+                                children: [
+                                  Text(
+                                    '$_delayCount',
+                                    style: TextStyle(
+                                      color: _ink,
+                                      fontSize: 28,
+                                      fontWeight: FontWeight.w800,
+                                      height: 1,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    delayWord,
+                                    style: TextStyle(
+                                      color: _ink,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : Text(
+                                'Delayed',
+                                style: TextStyle(
+                                  color: _ink,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                      ),
+                      Container(
+                        width: 1,
+                        margin: const EdgeInsets.symmetric(horizontal: 14),
+                        color: _muted.withValues(alpha: 0.25),
+                      ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              '+$_totalDelayDays $totalDayWord',
+                              style: TextStyle(
+                                color: amberText,
+                                fontSize: 19,
+                                fontWeight: FontWeight.w800,
+                                height: 1.1,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Total delay',
+                              style: TextStyle(
+                                color: _muted,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                );
-              },
+                ),
+              ],
             ),
           ),
-        ),
-      ],
+          if (_delays.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Delay history',
+                    style: TextStyle(
+                      color: _ink,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                Text(
+                  '${_delays.length} $recordWord',
+                  style: TextStyle(
+                    color: _muted,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            for (var i = 0; i < _delays.length; i++) ...[
+              _DelayHistoryCard(
+                index: int.tryParse(_delays[i]['index']?.toString() ?? '') ??
+                    (i + 1),
+                delay: _delays[i],
+                onTap: () => _openDelayDetail(_delays[i]),
+              ),
+              const SizedBox(height: 10),
+            ],
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+              decoration: BoxDecoration(
+                color: dark ? const Color(0xFF231F36) : const Color(0xFFEEF2FF),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: const Color(0xFF6366F1)
+                      .withValues(alpha: dark ? 0.45 : 0.3),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF6366F1)
+                          .withValues(alpha: dark ? 0.18 : 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(
+                      Icons.layers_rounded,
+                      color: dark
+                          ? const Color(0xFF818CF8)
+                          : const Color(0xFF4F46E5),
+                      size: 19,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Total accumulated delay',
+                      style: TextStyle(
+                        color: _ink,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '+$_totalDelayDays $totalDayWord',
+                    style: TextStyle(
+                      color: amberText,
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -1089,6 +1350,281 @@ class _TimelineTaskDetailSheet extends StatelessWidget {
         children: [
           SizedBox(
             width: 110,
+            child: Text(
+              label,
+              style: TextStyle(
+                color: _muted,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: TextStyle(
+                color: _ink,
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DelayHistoryCard extends StatelessWidget {
+  final int index;
+  final Map<String, dynamic> delay;
+  final VoidCallback onTap;
+
+  const _DelayHistoryCard({
+    required this.index,
+    required this.delay,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = AppTheme.isDark;
+    const amber = Color(0xFFFBBF24);
+    const amberLight = Color(0xFFB45309);
+    final amberText = dark ? amber : amberLight;
+    final title =
+        (delay['title'] ?? delay['activity_label'] ?? 'Project delay')
+            .toString()
+            .trim();
+    final dateDisplay =
+        (delay['date_display'] ?? delay['date'] ?? '').toString().trim();
+    final days = int.tryParse(delay['delay_days']?.toString() ?? '') ?? 0;
+    final dayWord = days == 1 ? 'day' : 'days';
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: _cardSurface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppTheme.border),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: dark
+                    ? const Color(0xFF422F1C)
+                    : const Color(0xFFFEF3C7),
+                shape: BoxShape.circle,
+              ),
+              child: Text(
+                '$index',
+                style: TextStyle(
+                  color: amberText,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title.isEmpty ? 'Project delay' : title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: _ink,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      height: 1.25,
+                    ),
+                  ),
+                  if (dateDisplay.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.calendar_today_outlined,
+                          size: 12,
+                          color: _muted,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          dateDisplay,
+                          style: TextStyle(
+                            color: _muted,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: dark
+                    ? const Color(0xFF3E2D18)
+                    : const Color(0xFFFEF3C7),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: const Color(0xFFF59E0B)
+                      .withValues(alpha: dark ? 0.45 : 0.38),
+                ),
+              ),
+              child: Text(
+                '+$days $dayWord',
+                style: TextStyle(
+                  color: amberText,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Icon(
+              Icons.chevron_right_rounded,
+              color: _muted,
+              size: 20,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DelayDetailSheet extends StatelessWidget {
+  final Map<String, dynamic> delay;
+
+  const _DelayDetailSheet({required this.delay});
+
+  String? _str(String key) {
+    final text = delay[key]?.toString().trim();
+    if (text == null || text.isEmpty || text == 'null') return null;
+    return text;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = AppTheme.isDark;
+    final amberText =
+        dark ? const Color(0xFFFBBF24) : const Color(0xFFB45309);
+    final title = _str('title') ?? 'Project delay';
+    final days = int.tryParse(delay['delay_days']?.toString() ?? '') ?? 0;
+    final dayWord = days == 1 ? 'day' : 'days';
+    final dateDisplay = _str('date_display') ?? _str('date');
+    final activityLabel = _str('activity_label');
+    final status = _str('status');
+    final notes = _str('notes');
+
+    return DraggableScrollableSheet(
+      initialChildSize: 0.45,
+      minChildSize: 0.3,
+      maxChildSize: 0.85,
+      builder: (context, scrollController) {
+        return Container(
+          decoration: BoxDecoration(
+            color: AppTheme.getBackgroundPrimary(context),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          ),
+          child: Column(
+            children: [
+              Container(
+                margin: const EdgeInsets.only(top: 12),
+                width: 42,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: _muted.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+              Expanded(
+                child: ListView(
+                  controller: scrollController,
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            title,
+                            style: TextStyle(
+                              color: _ink,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: dark
+                                ? const Color(0xFF3E2D18)
+                                : const Color(0xFFFEF3C7),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: const Color(0xFFF59E0B)
+                                  .withValues(alpha: dark ? 0.45 : 0.38),
+                            ),
+                          ),
+                          child: Text(
+                            '+$days $dayWord',
+                            style: TextStyle(
+                              color: amberText,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    if (dateDisplay != null) _row('Date', dateDisplay),
+                    if (activityLabel != null) _row('Activity', activityLabel),
+                    if (status != null)
+                      _row(
+                        'Status',
+                        status[0].toUpperCase() + status.substring(1),
+                      ),
+                    if (notes != null) _row('Notes', notes),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _row(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 100,
             child: Text(
               label,
               style: TextStyle(

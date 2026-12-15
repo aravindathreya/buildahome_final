@@ -55,6 +55,9 @@ import 'Payments.dart';
 import 'SlotsScreen.dart';
 import 'UploadPaymentProofScreen.dart';
 import 'user_facing_error.dart';
+import 'services/offline/offline_upload_queue.dart';
+import 'services/offline/offline_upload_steps.dart';
+import 'services/offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 
 const String _workflowApiBaseUrl = kProductionApiBaseUrl;
 Color get _premiumBackground => AppTheme.darkBackgroundPrimary;
@@ -7710,14 +7713,26 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         );
       }
 
-      final streamedResponse =
-          await _workflowSend(request, task).timeout(Duration(seconds: 60));
+      final streamedResponse = await _bil77WorkflowSend(
+        request,
+        task,
+        sources: [
+          for (final r in responses)
+            if (r.file != null)
+              OfflineFileSource(r.file!.path,
+                  field: 'ucl_file_' + r.itemId.toString(), filename: r.file!.name),
+        ],
+        title: 'Checklist follow-up files',
+      );
       final response = await http.Response.fromStream(streamedResponse);
       final message = _successMessageOrThrow(
         response,
         'Checklist response submitted',
       );
       _showSnackBar(message);
+      return true;
+    } on OfflineUploadQueued catch (e) {
+      _showSnackBar(e.toString());
       return true;
     } catch (e) {
       _showSnackBar(userFacingError(e), isError: true);
@@ -8238,8 +8253,15 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 }
                 _appendWorkflowVideoDurationField(request, selectedFiles);
 
-                final streamedResponse =
-                    await _workflowSend(request, task).timeout(Duration(seconds: 60));
+                final streamedResponse = await _bil77WorkflowSend(
+                  request,
+                  task,
+                  sources: [
+                    for (final file in selectedFiles)
+                      OfflineFileSource(file.path, field: 'files', filename: file.name),
+                  ],
+                  title: 'Task upload',
+                );
                 final response =
                     await http.Response.fromStream(streamedResponse);
                 final message = _successMessageOrThrow(
@@ -8257,6 +8279,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 refreshAfterClose = true;
                 taskFinishedAfterClose =
                     decoded is Map && decoded['task_completed'] == true;
+                _popWorkflowSheet(navigator);
+              } on OfflineUploadQueued catch (e) {
+                _showSnackBar(e.toString());
+                closeSheet = true;
                 _popWorkflowSheet(navigator);
               } catch (e) {
                 final errorMessage =
@@ -8993,8 +9019,15 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 );
                 _appendWorkflowVideoDurationField(request, [pendingFile!]);
 
-                final streamedResponse =
-                    await _workflowSend(request, task).timeout(const Duration(seconds: 60));
+                final streamedResponse = await _bil77WorkflowSend(
+                  request,
+                  task,
+                  sources: [
+                    OfflineFileSource(pendingFile!.path,
+                        field: 'files', filename: pendingFile!.name),
+                  ],
+                  title: 'Task progress upload',
+                );
                 final response =
                     await http.Response.fromStream(streamedResponse);
                 final message = _successMessageOrThrow(
@@ -9026,6 +9059,16 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 if (closeSheet) {
                   _popWorkflowSheet(navigator);
                 }
+              } on OfflineUploadQueued catch (e) {
+                _showSnackBar(e.toString());
+                closeSheet = true;
+                if (mounted) {
+                  setSheetState(() {
+                    pendingFile = null;
+                    percentController.clear();
+                  });
+                }
+                _popWorkflowSheet(navigator);
               } catch (e) {
                 if (!mounted) return;
                 final errorMessage =
@@ -9865,8 +9908,34 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
           }
         }
 
-        final streamed =
-            await _workflowSend(request, task).timeout(Duration(seconds: 60));
+        final streamed = await _bil77WorkflowSend(
+          request,
+          task,
+          sources: [
+            for (final row in validRows) ...[
+              if (allowImage &&
+                  row.file != null &&
+                  row.file!.path.isNotEmpty &&
+                  _isAllowedWorkflowUploadFile(row.file!, uploadSources))
+                OfflineFileSource(row.file!.path,
+                    field: 'ucl_file_' + row.id.toString(), filename: row.file!.name),
+              if (allowVideo &&
+                  row.videoFile != null &&
+                  row.videoFile!.path.isNotEmpty &&
+                  _isAllowedWorkflowUploadFile(row.videoFile!, uploadSources))
+                OfflineFileSource(row.videoFile!.path,
+                    field: 'ucl_video_' + row.id.toString(),
+                    filename: row.videoFile!.name),
+              if (allowDocument &&
+                  row.docFile != null &&
+                  row.docFile!.path.isNotEmpty &&
+                  _isAllowedWorkflowUploadFile(row.docFile!, uploadSources))
+                OfflineFileSource(row.docFile!.path,
+                    field: 'ucl_doc_' + row.id.toString(), filename: row.docFile!.name),
+            ],
+          ],
+          title: 'User checklist files',
+        );
         final response = await http.Response.fromStream(streamed);
         final message = _successMessageOrThrow(
           response,
@@ -9894,6 +9963,9 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       final message =
           _successMessageOrThrow(response, 'User checklist submitted');
       _showSnackBar(message);
+      return true;
+    } on OfflineUploadQueued catch (e) {
+      _showSnackBar(e.toString());
       return true;
     } catch (e) {
       _showSnackBar(userFacingError(e), isError: true);
@@ -15204,6 +15276,51 @@ Future<_SelectedUploadFile?> _recordWorkflowVideoFile({
   return finalized;
 }
 
+
+  // BIL-77: send a workflow upload; if there is no network, save it on the
+  // phone and throw OfflineUploadQueued (shown as the "saved" message).
+  Future<http.StreamedResponse> _bil77WorkflowSend(
+    http.MultipartRequest request,
+    Map? task, {
+    required List<OfflineFileSource> sources,
+    required String title,
+    Duration timeout = const Duration(seconds: 90),
+  }) async {
+    if (sources.isEmpty) {
+      return _workflowSend(request, task).timeout(timeout);
+    }
+    final clientId = newOfflineId();
+    request.fields['client_upload_id'] = clientId;
+    Future<void> queue() async {
+      await OfflineUploads.instance.enqueue(
+        kind: 'workflow_upload',
+        title: title,
+        steps: [
+          offlineMultipartStep(
+            request,
+            sources,
+            success: '2xx_not_false',
+            userId: request.fields['user_id'],
+            timeoutSeconds: 300,
+          )..clientId = clientId,
+        ],
+      );
+      throw const OfflineUploadQueued('workflow');
+    }
+
+    if (!await OfflineUploads.instance.isOnline()) {
+      await queue();
+    }
+    try {
+      return await _workflowSend(request, task).timeout(timeout);
+    } catch (e) {
+      if (isConnectionError(e) || offlineIsNetworkFailure(e)) {
+        await queue();
+      }
+      rethrow;
+    }
+  }
+
 void _appendWorkflowVideoDurationField(
   http.MultipartRequest request,
   List<_SelectedUploadFile> files,
@@ -16101,8 +16218,15 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
                 _appendWorkflowVideoDurationField(request, selectedFiles);
               }
 
-              final streamedResponse =
-                  await _workflowSend(request, task).timeout(const Duration(seconds: 90));
+              final streamedResponse = await _bil77WorkflowSend(
+                request,
+                task,
+                sources: [
+                  for (final file in selectedFiles)
+                    OfflineFileSource(file.path, field: 'files', filename: file.name),
+                ],
+                title: 'Site proof upload',
+              );
               final response = await http.Response.fromStream(streamedResponse);
               final message = _workflowResponseMessageOrThrow(
                 response,
@@ -16124,6 +16248,16 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
                 success: true,
                 taskCompleted: taskCompleted,
                 message: message,
+              );
+              if (sheetContext.mounted) Navigator.pop(sheetContext);
+            } on OfflineUploadQueued catch (e) {
+              submitResult = _IndentPoSiteProofSubmitResult(
+                success: false,
+                taskCompleted: false,
+                message: e.toString(),
+              );
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                SnackBar(content: Text(e.toString())),
               );
               if (sheetContext.mounted) Navigator.pop(sheetContext);
             } catch (e) {

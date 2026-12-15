@@ -1,4 +1,6 @@
 import 'chat_v1_api.dart';
+import '../services/offline/offline_upload_queue.dart';
+import '../services/offline/offline_chat_steps.dart';
 import 'chat_v1_models.dart';
 
 /// Difference of Cost service — backed by `/api/v1/chat` DOC APIs (web sync).
@@ -57,6 +59,31 @@ class ChatV1DocStore {
   }) async {
     String? pdfUrl;
     var resolvedName = pdfName;
+    final bil77HasPdf =
+        pdfBytes != null && pdfName != null && pdfName.isNotEmpty;
+    final bil77Body = <String, dynamic>{
+      'description': description,
+      'amount': amount,
+      if (notes.isNotEmpty) 'notes': notes,
+      'causes_delay': causesDelay,
+        if (causesDelay && delayActivityId != null && delayActivityId.isNotEmpty)
+          'delay_activity_id': delayActivityId,
+        if (causesDelay &&
+            delayActivityLabel != null &&
+            delayActivityLabel.isNotEmpty)
+          'delay_activity_label': delayActivityLabel,
+        if (causesDelay && delayDays != null) 'delay_days': delayDays,
+    };
+    if (bil77HasPdf && !await OfflineUploads.instance.isOnline()) {
+      await _bil77QueueDocPdf(
+        update: false,
+        id: salesSopId,
+        body: bil77Body,
+        pdfBytes: pdfBytes,
+        pdfName: pdfName,
+      );
+    }
+    try {
     if (pdfBytes != null && pdfName != null && pdfName.isNotEmpty) {
       final upload = await _api.uploadDiscussionAttachment(
         bytes: pdfBytes,
@@ -82,6 +109,20 @@ class ChatV1DocStore {
       delayDays: delayDays,
     );
     return ChatV1DocRequest.fromJson(raw);
+    } catch (e) {
+      if (bil77HasPdf && e is! OfflineUploadQueued && await offlineShouldQueue(e)) {
+        await _bil77QueueDocPdf(
+          update: false,
+          id: salesSopId,
+          body: bil77Body,
+          pdfBytes: pdfBytes,
+          pdfName: pdfName,
+          uploadedUrl: pdfUrl,
+          uploadedName: resolvedName,
+        );
+      }
+      rethrow;
+    }
   }
 
   /// Saves changes to an existing Difference of Cost.
@@ -102,6 +143,31 @@ class ChatV1DocStore {
   }) async {
     String? pdfUrl;
     String? resolvedName;
+    final bil77HasPdf =
+        pdfBytes != null && pdfName != null && pdfName.isNotEmpty;
+    final bil77Body = <String, dynamic>{
+      'description': description,
+      'amount': amount,
+      if (notes.isNotEmpty) 'notes': notes,
+      'causes_delay': causesDelay,
+        if (causesDelay && delayActivityId != null && delayActivityId.isNotEmpty)
+          'delay_activity_id': delayActivityId,
+        if (causesDelay &&
+            delayActivityLabel != null &&
+            delayActivityLabel.isNotEmpty)
+          'delay_activity_label': delayActivityLabel,
+        if (causesDelay && delayDays != null) 'delay_days': delayDays,
+    };
+    if (bil77HasPdf && !await OfflineUploads.instance.isOnline()) {
+      await _bil77QueueDocPdf(
+        update: true,
+        id: docId,
+        body: bil77Body,
+        pdfBytes: pdfBytes,
+        pdfName: pdfName,
+      );
+    }
+    try {
     if (pdfBytes != null && pdfName != null && pdfName.isNotEmpty) {
       final upload = await _api.uploadDiscussionAttachment(
         bytes: pdfBytes,
@@ -130,6 +196,50 @@ class ChatV1DocStore {
       delayDays: delayDays,
     );
     return ChatV1DocRequest.fromJson(raw);
+    } catch (e) {
+      if (bil77HasPdf && e is! OfflineUploadQueued && await offlineShouldQueue(e)) {
+        await _bil77QueueDocPdf(
+          update: true,
+          id: docId,
+          body: bil77Body,
+          pdfBytes: pdfBytes,
+          pdfName: pdfName,
+          uploadedUrl: pdfUrl,
+          uploadedName: resolvedName,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _bil77QueueDocPdf({
+    required bool update,
+    required String id,
+    required Map<String, dynamic> body,
+    required List<int> pdfBytes,
+    required String pdfName,
+    String? uploadedUrl,
+    String? uploadedName,
+  }) async {
+    final steps = await buildDocPdfSteps(
+      update: update,
+      id: id,
+      body: body,
+      pdf: OfflineChatFile(
+        name: pdfName,
+        bytes: pdfBytes,
+        size: pdfBytes.length,
+        contentType: 'application/pdf',
+        uploadedUrl: uploadedUrl,
+        uploadedName: uploadedName,
+      ),
+    );
+    await OfflineUploads.instance.enqueue(
+      kind: update ? 'doc_update' : 'doc_create',
+      title: (update ? 'DOC update: ' : 'New DOC: ') + pdfName,
+      steps: steps,
+    );
+    throw const OfflineUploadQueued('doc');
   }
 
   Future<ChatV1DocRequest> approve(String docId) async {
@@ -142,12 +252,14 @@ class ChatV1DocStore {
     required String body,
     List<Map<String, dynamic>>? attachments,
     List<int>? mentionedUserIds,
+    String? clientMessageId,
   }) async {
     final raw = await _api.sendDocMessage(
       docId,
       body: body,
       attachments: attachments,
       mentionedUserIds: mentionedUserIds,
+      clientMessageId: clientMessageId,
     );
     return ChatV1DocMessage.fromJson(raw);
   }

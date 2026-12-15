@@ -263,14 +263,19 @@ class ViewIndentsState extends State<ViewIndents> {
                                         child: Text("Edit",
                                             style: TextStyle(
                                                 color: Colors.white))),
-                                    onTap: () {
-                                      Navigator.push(
+                                    onTap: () async {
+                                      final editedIndent = await Navigator.push(
                                         context,
                                         MaterialPageRoute(
                                             builder: (context) =>
                                                 EditIndentLayout(
                                                     indents[Index])),
                                       );
+                                      // Edited and approved: reload so the old
+                                      // Site Engineer values are not shown.
+                                      if (editedIndent != null && mounted) {
+                                        call();
+                                      }
                                     },
                                   ),
                                   InkWell(

@@ -56,6 +56,9 @@ class DataProvider {
   String? clientProjectCompletion;
   /// Extra construction days from approved DOCs (Main Critical timeline).
   double clientDocDelayDays = 0;
+  int clientDelayCount = 0;
+  int clientTotalDelayDays = 0;
+  List<Map<String, dynamic>> clientDelayHistory = [];
   /// Full construction duration, including approved DOC extra days.
   int? clientTotalDays;
   /// Planned duration before DOC delays.
@@ -629,6 +632,8 @@ class DataProvider {
         clientTimelineUpcomingCount =
             int.tryParse(decoded['upcoming_count']?.toString() ?? '') ?? 0;
 
+        _applyTimelineDelaySummary(decoded);
+
         _logTimelineDurationFields(clientTimelineTasks);
 
         _applyPendingTasksFromPayload(decoded, null);
@@ -731,6 +736,7 @@ class DataProvider {
             clientCriticalTimelineTasks
                 .where((t) => t['is_upcoming'] == true)
                 .length;
+    _applyTimelineDelaySummary(decoded);
     clientCriticalTimelineLoaded = true;
   }
 
@@ -1786,6 +1792,9 @@ class DataProvider {
   void _clearProjectDuration() {
     clientProjectCompletion = null;
     clientDocDelayDays = 0;
+    clientDelayCount = 0;
+    clientTotalDelayDays = 0;
+    clientDelayHistory = [];
     clientTotalDays = null;
     clientBaseTotalDays = null;
   }
@@ -1794,6 +1803,9 @@ class DataProvider {
     if (currentRole == 'Client' && prefs.containsKey('completed')) {
       clientProjectCompletion = prefs.getString('completed');
       clientDocDelayDays = prefs.getDouble('doc_delay_days') ?? 0;
+      clientDelayCount = prefs.getInt('delay_count') ?? 0;
+      clientTotalDelayDays =
+          prefs.getInt('total_delay_days') ?? clientDocDelayDays.round();
       clientTotalDays =
           _dayCount(prefs.getInt('total_days'));
       clientBaseTotalDays = _dayCount(prefs.getInt('base_total_days'));
@@ -1809,6 +1821,8 @@ class DataProvider {
     if (currentRole != 'Client') return;
     await prefs.remove('completed');
     await prefs.remove('doc_delay_days');
+    await prefs.remove('delay_count');
+    await prefs.remove('total_delay_days');
     await prefs.remove('total_days');
     await prefs.remove('base_total_days');
   }
@@ -1819,6 +1833,8 @@ class DataProvider {
     if (percent == null || percent.isEmpty) return;
     prefs.setString('completed', percent);
     prefs.setDouble('doc_delay_days', clientDocDelayDays);
+    prefs.setInt('delay_count', clientDelayCount);
+    prefs.setInt('total_delay_days', clientTotalDelayDays);
     final total = clientTotalDays;
     if (total == null) {
       prefs.remove('total_days');
@@ -1842,6 +1858,48 @@ class DataProvider {
       currentRole = prefs.getString('role');
     }
     await _loadProjectPercentage(projectId, prefs);
+  }
+
+  void _applyTimelineDelaySummary(Map<String, dynamic> map) {
+    final summaryRaw = map['delay_summary'];
+    final summary = summaryRaw is Map
+        ? Map<String, dynamic>.from(summaryRaw)
+        : <String, dynamic>{};
+
+    final rawList = summary['delays'] ?? map['delay_history'] ?? map['delays'];
+    if (rawList is List) {
+      clientDelayHistory = rawList
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    }
+
+    final parsedCount = _dayCount(summary['delay_count'] ?? map['delay_count']);
+    if (parsedCount != null) {
+      clientDelayCount = parsedCount < 0 ? 0 : parsedCount;
+    } else if (rawList is List) {
+      clientDelayCount = clientDelayHistory.length;
+    }
+    if (clientDelayCount == 0 && clientDelayHistory.isNotEmpty) {
+      clientDelayCount = clientDelayHistory.length;
+    }
+
+    final parsedDays = _dayCount(
+      summary['total_delay_days'] ??
+          map['total_delay_days'] ??
+          map['doc_delay_days_total'] ??
+          map['doc_delay_days'],
+    );
+    if (parsedDays != null) {
+      clientTotalDelayDays = parsedDays < 0 ? 0 : parsedDays;
+      if (clientDocDelayDays <= 0 && clientTotalDelayDays > 0) {
+        clientDocDelayDays = clientTotalDelayDays.toDouble();
+      }
+    } else if (rawList is List) {
+      clientTotalDelayDays = clientDelayHistory.fold<int>(0, (sum, item) {
+        return sum + (_dayCount(item['delay_days']) ?? 0);
+      });
+    }
   }
 
   // Helper method to load project completion percentage.
@@ -1881,6 +1939,10 @@ class DataProvider {
           detail.percentText!.isNotEmpty) {
         clientProjectCompletion = detail.percentText;
         clientDocDelayDays = detail.docDays;
+        clientTotalDelayDays = detail.docDays.round();
+        if (detail.rawMap != null) {
+          _applyTimelineDelaySummary(detail.rawMap!);
+        }
         clientTotalDays = detail.totalDays;
         clientBaseTotalDays = detail.baseTotalDays;
         _persistProjectDuration(prefs);
@@ -1927,6 +1989,7 @@ class DataProvider {
         baseTotalDays: _dayCount(map['base_total_days']),
         projectMappingResolved: map['project_mapping_resolved'] == true,
         available: map['available'] is bool ? map['available'] as bool : null,
+        rawMap: map,
       );
     } catch (_) {
       return null;
@@ -2853,6 +2916,9 @@ class DataProvider {
     _clearSalesSopIdCacheInMemory();
     clientProjectCompletion = null;
     clientDocDelayDays = 0;
+    clientDelayCount = 0;
+    clientTotalDelayDays = 0;
+    clientDelayHistory = [];
     clientTotalDays = null;
     clientBaseTotalDays = null;
     clientProjectUpdates = null;
@@ -2915,6 +2981,9 @@ class DataProvider {
     clientProjectLocation = null;
     clientProjectCompletion = null;
     clientDocDelayDays = 0;
+    clientDelayCount = 0;
+    clientTotalDelayDays = 0;
+    clientDelayHistory = [];
     clientTotalDays = null;
     clientBaseTotalDays = null;
     clientProjectUpdates = null;
@@ -3002,6 +3071,7 @@ class _ProjectPercentageDetail {
   final int? baseTotalDays;
   final bool projectMappingResolved;
   final bool? available;
+  final Map<String, dynamic>? rawMap;
 
   const _ProjectPercentageDetail({
     this.percentText,
@@ -3010,5 +3080,6 @@ class _ProjectPercentageDetail {
     this.baseTotalDays,
     this.projectMappingResolved = false,
     this.available,
+    this.rawMap,
   });
 }

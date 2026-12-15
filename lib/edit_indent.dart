@@ -138,7 +138,11 @@ class EditIndentLayout extends StatelessWidget {
           titleTextStyle: TextStyle(color: AppTheme.darkTextPrimary, fontSize: 18, fontWeight: FontWeight.w800),
         ),
 
-        body: EditIndent(this.indent),
+        body: EditIndent(
+          this.indent,
+          // Close this screen and hand the saved values back to the list that opened it.
+          onFinished: (result) => Navigator.of(context).pop(result),
+        ),
       ),
     );
   }
@@ -146,7 +150,8 @@ class EditIndentLayout extends StatelessWidget {
 
 class EditIndent extends StatefulWidget {
   var indent;
-  EditIndent(this.indent);
+  final void Function(dynamic result)? onFinished;
+  EditIndent(this.indent, {this.onFinished});
 
   @override
   EditIndentState createState() {
@@ -481,24 +486,35 @@ class EditIndentState extends State<EditIndent> {
             }
 
             Navigator.of(context, rootNavigator: true).pop();
+            final rootNavigator = Navigator.of(context, rootNavigator: true);
             showDialog(
+                barrierDismissible: false,
                 context: context,
                 builder: (BuildContext context) {
                   return ShowAlert("Indent updated and approved!", false);
                 });
-            Navigator.pop(context);
-            Navigator.push(
-              context,
-              MaterialPageRoute(builder: (context) => IndentsScreenLayout()),
-            );
-            setState(() {
-              projectName = 'Select project';
-              projectId = null;
-              material = 'Select material';
-              unit = 'Unit';
-              quantityTextController.text = '';
-              purposeTextController.text = '';
-            });
+            await Future.delayed(const Duration(milliseconds: 900));
+            rootNavigator.pop();
+            // The list that opened this screen still holds the Site Engineer's
+            // original values. Hand back what was saved so it can drop the
+            // approved indent and reload from the server.
+            final savedIndent = <String, dynamic>{
+              if (this.indent is Map) ...Map<String, dynamic>.from(this.indent),
+              'id': this.indent['id'],
+              'status': 'approved',
+              'project_id': projectId,
+              'project_name': projectName,
+              'material': material,
+              'quantity': quantityTextController.text,
+              'unit': unit,
+              'purpose': purposeTextController.text,
+            };
+            final finish = widget.onFinished;
+            if (finish != null) {
+              finish(savedIndent);
+            } else if (mounted) {
+              Navigator.pop(context, savedIndent);
+            }
 
             //set_response_text(response.body);
           },

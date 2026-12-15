@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:image_picker/image_picker.dart';
 import 'app_theme.dart';
 import 'user_facing_error.dart';
+import 'services/offline/offline_upload_queue.dart';
 import 'services/camera_permission.dart';
 import 'services/camera_capture_recovery.dart';
 import 'services/daily_update_prompt_service.dart';
@@ -936,6 +937,75 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
     );
   }
 
+
+  Future<void> _bil77QueueDpr({
+    required int from,
+    required dynamic tradesmenMap,
+    required String date,
+    String? savedImageName,
+    String? firstImgClientId,
+    String? firstSaveClientId,
+  }) async {
+    final paths = List<String>.from(selectedPictureFilePaths);
+    final start = from < 0 ? 0 : from;
+    if (paths.isEmpty) {
+      await OfflineUploads.instance.enqueue(
+        kind: 'dpr',
+        title: 'Daily progress report',
+        steps: [
+          OfflineStep(
+            encoding: 'form',
+            url: 'https://office.buildahome.in/API/add_daily_update',
+            fields: {
+              'pr_id': projectId.toString(),
+              'date': date,
+              'desc': dailyUpdateTextController.text,
+              'tradesmenMap': tradesmenMap.toString(),
+              'image': '',
+            },
+            success: 'dpr_saved',
+            clientIdField: 'client_upload_id',
+            clientId: firstSaveClientId,
+          ),
+        ],
+      );
+      return;
+    }
+    for (var i = start; i < paths.length; i++) {
+      final uploadDone = savedImageName != null && i == start;
+      final isFirst = i == start;
+      await OfflineUploads.instance.enqueue(
+        kind: 'dpr',
+        title: 'Daily progress report photo',
+        steps: [
+          if (!uploadDone)
+            OfflineStep(
+              encoding: 'multipart',
+              url: 'https://office.buildahome.in/API/dpr_image_upload',
+              files: [OfflineFilePart(field: 'image', path: paths[i])],
+              success: 'text_success',
+              clientIdField: 'client_upload_id',
+              clientId: isFirst ? firstImgClientId : null,
+            ),
+          OfflineStep(
+            encoding: 'form',
+            url: 'https://office.buildahome.in/API/add_daily_update',
+            fields: {
+              'pr_id': projectId.toString(),
+              'date': date,
+              'desc': dailyUpdateTextController.text,
+              'tradesmenMap': tradesmenMap.toString(),
+              'image': uploadDone ? savedImageName : '{{s0.\$filename.0}}',
+            },
+            success: 'dpr_saved',
+            clientIdField: 'client_upload_id',
+            clientId: isFirst ? firstSaveClientId : null,
+          ),
+        ],
+      );
+    }
+  }
+
   Future<void> _handleSubmit() async {
     // Validation
     if (selectedProject == null) {
@@ -997,18 +1067,57 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
     try {
       var tradesmenMap = selectedTradesmen;
 
+      final bil77Date = new DateFormat('EEEE MMMM dd yyyy').format(DateTime.now()).toString();
+      if (!await OfflineUploads.instance.isOnline()) {
+        await _bil77QueueDpr(from: 0, tradesmenMap: tradesmenMap, date: bil77Date);
+        _dismissUploadDialog();
+        if (!mounted) return;
+        setState(() {
+          selectedPictures.clear();
+          selectedPictureFilePaths.clear();
+          selectedPictureFilenames.clear();
+          dailyUpdateTextController.text = '';
+          selectedTradesmen.clear();
+          attachPictureButtonText = "Add picture from phone";
+          isUploading = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text(offlineQueuedMessage)),
+        );
+        return;
+      }
+
       // Handle case with no images
       if (selectedPictures.length == 0) {
-        var url = 'https://office.buildahome.in/API/add_daily_update';
-        var response = await http.post(Uri.parse(url), body: {
-          'pr_id': projectId.toString(),
-          'date': new DateFormat('EEEE MMMM dd yyyy').format(DateTime.now()).toString(),
-          'desc': dailyUpdateTextController.text,
-          'tradesmenMap': tradesmenMap.toString(),
-          'image': ''
-        });
-
+        final bil77SaveId = newOfflineId();
+        http.Response response;
+        try {
+          response = await http.post(Uri.parse('https://office.buildahome.in/API/add_daily_update'), body: {
+            'pr_id': projectId.toString(),
+            'date': bil77Date,
+            'desc': dailyUpdateTextController.text,
+            'tradesmenMap': tradesmenMap.toString(),
+            'image': '',
+            'client_upload_id': bil77SaveId,
+          });
+        } catch (e) {
+          if (!isConnectionError(e)) rethrow;
+          await _bil77QueueDpr(
+            from: 0,
+            tradesmenMap: tradesmenMap,
+            date: bil77Date,
+            firstSaveClientId: bil77SaveId,
+          );
+          if (mounted) {
+            setState(() { isUploading = false; });
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text(offlineQueuedMessage)),
+            );
+          }
+          return;
+        }
         if (response.statusCode == 200) {
+
           await DailyUpdatePromptService.markSubmittedToday();
           if (!mounted) return;
           setState(() {
@@ -1076,6 +1185,10 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
       List<String> failedReasons = [];
 
       for (int x = 0; x < selectedPictures.length; x++) {
+        bool bil77ImageDone = false;
+        String? bil77ImageName;
+        final bil77ImgId = newOfflineId();
+        final bil77SaveId = newOfflineId();
         try {
           if (!mounted) break;
           
@@ -1091,6 +1204,7 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
 
           var pic = await http.MultipartFile.fromPath("image", selectedPictureFilePaths[x]);
           request.files.add(pic);
+          request.fields['client_upload_id'] = bil77ImgId;
 
           // Track upload progress with timeout
           var fileResponse = await request.send().timeout(
@@ -1128,6 +1242,8 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
           }
 
           if (fileResponse.statusCode == 200 && responseString.trim().toString() == "success") {
+            bil77ImageDone = true;
+            bil77ImageName = pic.filename;
             // Image uploaded successfully, now add daily update
             var url = 'https://office.buildahome.in/API/add_daily_update';
             var response = await http.post(Uri.parse(url), body: {
@@ -1135,7 +1251,8 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
               'date': new DateFormat('EEEE MMMM dd yyyy').format(DateTime.now()).toString(),
               'desc': dailyUpdateTextController.text,
               'tradesmenMap': tradesmenMap.toString(),
-              'image': pic.filename
+              'image': pic.filename,
+              'client_upload_id': bil77SaveId,
             }).timeout(
               Duration(seconds: 30),
               onTimeout: () {
@@ -1268,6 +1385,27 @@ class AddDailyUpdateState extends State<AddDailyUpdateForm> {
             }
           }
         } catch (e) {
+          if (isConnectionError(e)) {
+            print('[AddDailyUpdate] Network error, queued for later: $e');
+            _dismissUploadDialog();
+            try {
+              await _bil77QueueDpr(
+                from: x,
+                tradesmenMap: tradesmenMap,
+                date: bil77Date,
+                savedImageName: bil77ImageDone ? bil77ImageName : null,
+                firstImgClientId: bil77ImgId,
+                firstSaveClientId: bil77SaveId,
+              );
+            } catch (_) {}
+            if (mounted) {
+              setState(() { isUploading = false; });
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text(offlineQueuedMessage)),
+              );
+            }
+            break;
+          }
           print('[AddDailyUpdate] Upload error: $e');
           _dismissUploadDialog();
           failedUploads.add(selectedPictureFilenames[x]);

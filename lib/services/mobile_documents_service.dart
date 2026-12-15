@@ -11,6 +11,8 @@ import 'mobile_documents.dart';
 import 'session_manager.dart';
 import 'workflow_document_service.dart';
 import '../user_facing_error.dart';
+import 'offline/offline_upload_queue.dart';
+import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 
 /// Fetches `GET /API/mobile/documents?project_id=` once per project, caches
 /// in SharedPreferences, and exposes a stale-while-revalidate snapshot.
@@ -388,6 +390,24 @@ class MobileDocumentsService {
     }
 
     Object? lastError;
+    final bil77ClientId = newOfflineId();
+    final bil77CanQueue = pathAction != 'delete';
+    var bil77NetFail = false;
+    var bil77ServerAnswered = false;
+    if (bil77CanQueue && !await OfflineUploads.instance.isOnline()) {
+      await bil77QueueDocument(
+        action: pathAction,
+        projectId: resolvedProject,
+        token: token,
+        section: section,
+        document: document,
+        categoryLabel: categoryLabel,
+        filePath: filePath,
+        fileBytes: fileBytes,
+        fileName: fileName,
+        clientId: bil77ClientId,
+      );
+    }
     for (final base in baseUrls) {
       for (final prefix in const ['API', 'api']) {
         final uri = Uri.parse('$base/$prefix/mobile/documents/$pathAction');
@@ -401,6 +421,9 @@ class MobileDocumentsService {
           request.fields['project_id'] = resolvedProject;
           request.fields['api_token'] = token;
           request.fields['action'] = pathAction;
+          if (bil77CanQueue) {
+            request.fields['client_upload_id'] = bil77ClientId;
+          }
           if (section != null) {
             request.fields['section_id'] = section.id;
             request.fields['section_label'] = section.label;
@@ -443,6 +466,7 @@ class MobileDocumentsService {
             const Duration(minutes: 2),
           );
           final response = await http.Response.fromStream(streamed);
+          bil77ServerAnswered = true;
           if (response.statusCode == 401 || response.statusCode == 403) {
             lastError = 'HTTP ${response.statusCode}';
             continue;
@@ -469,9 +493,26 @@ class MobileDocumentsService {
         } on SessionInvalidatedException {
           rethrow;
         } catch (e) {
+          if (isConnectionError(e) || offlineIsNetworkFailure(e)) {
+            bil77NetFail = true;
+          }
           lastError = e;
         }
       }
+    }
+    if (bil77CanQueue && bil77NetFail && !bil77ServerAnswered) {
+      await bil77QueueDocument(
+        action: pathAction,
+        projectId: resolvedProject,
+        token: token,
+        section: section,
+        document: document,
+        categoryLabel: categoryLabel,
+        filePath: filePath,
+        fileBytes: fileBytes,
+        fileName: fileName,
+        clientId: bil77ClientId,
+      );
     }
     throw Exception(
       userFacingError(
@@ -479,6 +520,82 @@ class MobileDocumentsService {
         fallback: 'Could not $pathAction document.',
       ),
     );
+  }
+
+  // BIL-77: save a document upload/replace on the phone when offline.
+  Future<void> bil77QueueDocument({
+    required String action,
+    required String projectId,
+    required String token,
+    WorkflowDocumentSection? section,
+    WorkflowDocumentUpload? document,
+    String? categoryLabel,
+    String? filePath,
+    Uint8List? fileBytes,
+    String? fileName,
+    required String clientId,
+  }) async {
+    final name = (fileName ?? 'document').trim();
+    String path;
+    if (fileBytes != null && fileBytes.isNotEmpty) {
+      path = await OfflineUploads.instance
+          .saveBytes(fileBytes, name.isEmpty ? 'document' : name);
+    } else if (filePath != null && filePath.trim().isNotEmpty) {
+      path = filePath.trim();
+    } else {
+      throw Exception('Select a file to upload.');
+    }
+    final fields = <String, String>{
+      'project_id': projectId,
+      'api_token': kOfflineTokenPlaceholder,
+      'action': action,
+    };
+    if (section != null) {
+      fields['section_id'] = section.id;
+      fields['section_label'] = section.label;
+      fields['category_id'] = section.categoryId;
+      if ((section.clientJourneyKey ?? '').isNotEmpty) {
+        fields['client_journey_key'] = section.clientJourneyKey!;
+      }
+    }
+    if ((categoryLabel ?? '').trim().isNotEmpty) {
+      fields['category_label'] = categoryLabel!.trim();
+    }
+    if (document != null) {
+      fields['document_id'] = document.id;
+      fields['document_key'] = document.documentKey;
+      if ((document.url ?? '').isNotEmpty) {
+        fields['url'] = document.url!;
+      }
+    }
+    await OfflineUploads.instance.enqueue(
+      kind: 'document',
+      title: 'Document ' + action,
+      steps: [
+        OfflineStep(
+          encoding: 'multipart',
+          url: baseUrls.first + '/API/mobile/documents/' + action,
+          fields: fields,
+          headers: {
+            'Accept': 'application/json',
+            'X-Api-Token': kOfflineTokenPlaceholder,
+            'Authorization': 'Bearer ' + kOfflineTokenPlaceholder,
+          },
+          files: [
+            OfflineFilePart(
+              field: 'file',
+              path: path,
+              filename: name.isEmpty ? null : name,
+            ),
+          ],
+          success: '2xx_not_false',
+          clientIdField: 'client_upload_id',
+          clientId: clientId,
+          timeoutSeconds: 300,
+        ),
+      ],
+    );
+    throw const OfflineUploadQueued('document');
   }
 
   String _mutateErrorMessage(http.Response response) {

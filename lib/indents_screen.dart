@@ -21,6 +21,7 @@ import 'services/indent_units.dart';
 import 'services/indent_dimensions.dart';
 import 'indent_proof.dart';
 import 'indent_list_helpers.dart';
+import 'services/offline/offline_upload_queue.dart';
 
 const int kIndentsCreateTab = 0;
 const int kIndentsViewOpenTab = 1;
@@ -1278,6 +1279,29 @@ class CreateIndentTabState extends State<CreateIndentTab> {
         } catch (e) {
           print('[CreateIndentTab] File upload error: $e');
           // Continue even if file upload fails
+          if (isConnectionError(e) || !await OfflineUploads.instance.isOnline()) {
+            try {
+              await OfflineUploads.instance.enqueue(
+                kind: 'indent_file',
+                title: 'Indent attachment',
+                steps: [
+                  OfflineStep(
+                    encoding: 'multipart',
+                    url: "https://office.buildahome.in/API/indent_file_uplpoad",
+                    fields: {'indent_id': indentId.toString()},
+                    files: [OfflineFilePart(field: 'file', path: attachedFile.path)],
+                    success: 'indent_file',
+                    clientIdField: 'client_upload_id',
+                  ),
+                ],
+              );
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text(offlineQueuedMessage)),
+                );
+              }
+            } catch (_) {}
+          }
         }
       }
 
@@ -2772,14 +2796,26 @@ class ViewOpenIndentsTabState extends State<ViewOpenIndentsTab> {
                                   children: [
                                     Expanded(
                                       child: InkWell(
-                                        onTap: () {
-                                          Navigator.push(
+                                        onTap: () async {
+                                          final editedIndent =
+                                              await Navigator.push(
                                             context,
                                             MaterialPageRoute(
                                                 builder: (context) =>
                                                     EditIndentLayout(
                                                         indents[Index])),
                                           );
+                                          // Edited and approved: the card on this
+                                          // screen still shows the Site Engineer's
+                                          // old values, so drop it and reload.
+                                          if (editedIndent != null && mounted) {
+                                            setState(() {
+                                              _pager.removeById(
+                                                  editedIndent['id']);
+                                              indents = _pager.visible;
+                                            });
+                                            call();
+                                          }
                                         },
                                         borderRadius: BorderRadius.circular(12),
                                         child: Container(

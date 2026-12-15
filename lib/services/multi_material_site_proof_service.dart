@@ -9,6 +9,9 @@ import '../models/multi_material_site_proof.dart';
 import 'api_base.dart';
 import 'api_http.dart';
 import 'session_manager.dart';
+import 'offline/offline_upload_queue.dart';
+import 'offline/offline_upload_steps.dart';
+import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 import '../user_facing_error.dart';
 
 /// Client for the multi-material site-proof APIs.
@@ -403,11 +406,49 @@ class MultiMaterialSiteProofService {
     final auth = await _authParams();
     int? lastStatus;
     String? lastMessage;
+    // BIL-77: one client id per upload action, sent online and on retry.
+    final bil77ClientId = newOfflineId();
+    var bil77NetFail = false;
+    Future<void> bil77Queue() async {
+      final request = http.MultipartRequest(
+          'POST', Uri.parse('$baseUrl/API/$pathSuffix'));
+      request.headers['Accept'] = 'application/json';
+      request.headers['X-Api-Token'] = auth.token;
+      request.headers['Authorization'] = 'Bearer ' + auth.token;
+      request.fields['api_token'] = auth.token;
+      if (auth.userId.isNotEmpty) {
+        request.fields['user_id'] = auth.userId;
+      }
+      request.fields.addAll(fields);
+      await OfflineUploads.instance.enqueue(
+        kind: 'multi_material_site_proof',
+        title: 'Site proof upload',
+        steps: [
+          offlineMultipartStep(
+            request,
+            [
+              for (final f in files)
+                OfflineFileSource(f.path,
+                    field: 'files',
+                    filename: f.path.split(Platform.pathSeparator).last),
+            ],
+            success: '2xx_not_false',
+            userId: auth.userId,
+            timeoutSeconds: 300,
+          )..clientId = bil77ClientId,
+        ],
+      );
+      throw const OfflineUploadQueued('multi_material');
+    }
 
+    if (!await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+    }
     for (final prefix in const ['API', 'api']) {
       final uri = Uri.parse('$baseUrl/$prefix/$pathSuffix');
       try {
         final request = http.MultipartRequest('POST', uri);
+        request.fields['client_upload_id'] = bil77ClientId;
         request.headers['Accept'] = 'application/json';
         request.headers['X-Api-Token'] = auth.token;
         request.headers['Authorization'] = 'Bearer ${auth.token}';
@@ -482,10 +523,16 @@ class MultiMaterialSiteProofService {
       } on MultiMaterialSiteProofException {
         rethrow;
       } catch (e) {
+        if (isConnectionError(e) || offlineIsNetworkFailure(e)) {
+          bil77NetFail = true;
+        }
         lastMessage = userFacingError(e);
       }
     }
 
+    if (bil77NetFail && lastStatus == null) {
+      await bil77Queue();
+    }
     throw MultiMaterialSiteProofException(
       lastMessage ?? 'Upload failed',
       statusCode: lastStatus,

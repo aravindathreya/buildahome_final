@@ -102,6 +102,66 @@ const Map<String, _CardMeta> _knownCards = {
   ),
 };
 
+/// True when a sales SOP card API response says the project is converted.
+/// Checks top-level is_converted, the card's own is_converted / title, and
+/// a positive converted_project_id.
+bool salesSopCardPayloadIsConverted(Map<String, dynamic> payload) {
+  if (_salesSopTruthy(payload['is_converted'])) return true;
+  final card = payload['card'];
+  if (card is Map) {
+    if (_salesSopTruthy(card['is_converted'])) return true;
+    if (payload['card_key']?.toString() == 'bills_10_percent' &&
+        card['title']?.toString().trim() == 'Project Payments') {
+      return true;
+    }
+  }
+  final convertedId =
+      int.tryParse(payload['converted_project_id']?.toString().trim() ?? '');
+  return convertedId != null && convertedId > 0;
+}
+
+bool _salesSopTruthy(dynamic v) {
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  final s = v?.toString().trim().toLowerCase() ?? '';
+  return s == '1' || s == 'true' || s == 'yes';
+}
+
+/// Tab / fallback label for a sales SOP card. After conversion the
+/// "10% & Bills" card is called "Project Payments".
+String salesSopCardLabel(
+  String key,
+  String? knownLabel, {
+  required bool projectConverted,
+}) {
+  if (key == 'bills_10_percent' && projectConverted) {
+    return 'Project Payments';
+  }
+  return knownLabel ??
+      key
+          .split('_')
+          .map((part) => part.isEmpty
+              ? part
+              : '${part[0].toUpperCase()}${part.substring(1)}')
+          .join(' ');
+}
+
+/// Header title shown inside a sales SOP card.
+String salesSopCardHeaderTitle(
+  String cardKey,
+  String? apiTitle,
+  String fallbackLabel, {
+  required bool projectConverted,
+}) {
+  final title = apiTitle ?? fallbackLabel;
+  if (cardKey == 'bills_10_percent' &&
+      projectConverted &&
+      title.trim().toLowerCase() == '10% & bills') {
+    return 'Project Payments';
+  }
+  return title;
+}
+
 class _CardMeta {
   final String label;
   final IconData icon;
@@ -141,6 +201,10 @@ class _SalesSopCardsScreenState extends State<SalesSopCardsScreen>
   final Map<String, Map<String, dynamic>?> _cardPayloads = {};
   final Map<String, String?> _cardErrors = {};
   final Set<String> _loadingKeys = {};
+
+  /// True once any card response says the project is converted. After
+  /// conversion the "10% & Bills" card is called "Project Payments".
+  bool _projectConverted = false;
 
   @override
   void initState() {
@@ -239,14 +303,18 @@ class _SalesSopCardsScreenState extends State<SalesSopCardsScreen>
     }
   }
 
+  void _noteConvertedFromPayload(Map<String, dynamic> payload) {
+    if (!_projectConverted && salesSopCardPayloadIsConverted(payload)) {
+      _projectConverted = true;
+    }
+  }
+
   String _labelFor(String key) {
-    return _knownCards[key]?.label ??
-        key
-            .split('_')
-            .map((part) => part.isEmpty
-                ? part
-                : '${part[0].toUpperCase()}${part.substring(1)}')
-            .join(' ');
+    return salesSopCardLabel(
+      key,
+      _knownCards[key]?.label,
+      projectConverted: _projectConverted,
+    );
   }
 
   IconData _iconFor(String key) {
@@ -298,6 +366,7 @@ class _SalesSopCardsScreenState extends State<SalesSopCardsScreen>
       }
 
       setState(() {
+        _noteConvertedFromPayload(payload);
         _cardPayloads[cardKey] = payload;
         _cardErrors[cardKey] = null;
         _loadingKeys.remove(cardKey);
@@ -452,7 +521,12 @@ class _SalesSopCardsScreenState extends State<SalesSopCardsScreen>
     final cardMap = card is Map
         ? Map<String, dynamic>.from(card)
         : <String, dynamic>{};
-    final title = cardMap['title']?.toString() ?? _labelFor(cardKey);
+    final title = salesSopCardHeaderTitle(
+      cardKey,
+      cardMap['title']?.toString(),
+      _labelFor(cardKey),
+      projectConverted: _projectConverted,
+    );
 
     return RefreshIndicator(
       color: AppTheme.navy,

@@ -18,6 +18,7 @@ import 'widgets/full_screen_progress.dart';
 import 'widgets/themed_scaffold.dart';
 import 'widgets/skeleton_loader.dart';
 import 'user_facing_error.dart';
+import 'services/offline/offline_upload_queue.dart';
 
 class InspectionRequestLayout extends StatefulWidget {
   final String? fixedProjectId;
@@ -1444,6 +1445,8 @@ class _ViewInspectionRequestsPageState extends State<ViewInspectionRequestsPage>
   bool _isLoading = false;
   bool _isDeleting = false;
   bool _isCompleting = false;
+  Future<void> Function({required bool reportDone})? _bil77QueueInspection;
+  bool _bil77InspectionReportDone = false;
   String? _currentUserId;
   bool _canDelete = false;
   String? _userRole;
@@ -1894,6 +1897,8 @@ class _ViewInspectionRequestsPageState extends State<ViewInspectionRequestsPage>
   }
 
   Future<void> _markAsComplete(int requestId, String projectId, String filePath, Map<String, dynamic> request) async {
+    _bil77QueueInspection = null;
+    _bil77InspectionReportDone = false;
     if (_isCompleting) return;
 
     setState(() {
@@ -1919,7 +1924,50 @@ class _ViewInspectionRequestsPageState extends State<ViewInspectionRequestsPage>
       // Upload report to site inspection reports API
       final uri = Uri.parse('https://office1.buildahome.in/api/site_visit_reports');
       final uploadRequest = http.MultipartRequest('POST', uri);
-      
+      final bil77Id = newOfflineId();
+      final bil77StatusId = newOfflineId();
+      uploadRequest.fields['client_upload_id'] = bil77Id;
+      Future<void> bil77Queue({required bool reportDone}) async {
+        await OfflineUploads.instance.enqueue(
+          kind: 'inspection_report',
+          title: 'Inspection report',
+          steps: [
+            if (!reportDone)
+              OfflineStep(
+                encoding: 'multipart',
+                url: 'https://office1.buildahome.in/api/site_visit_reports',
+                fields: {
+                  'created_by_user_id': (int.tryParse(userId) ?? userId).toString(),
+                  'project_id': projectId,
+                  'note': 'Inspection Report for Request #$requestId - ${request['category'] ?? ''}',
+                  'is_task': '0',
+                  'inspection_request_id': requestId.toString(),
+                },
+                files: [OfflineFilePart(field: 'attachment', path: filePath)],
+                clientIdField: 'client_upload_id',
+                clientId: bil77Id,
+              ),
+            OfflineStep(
+              encoding: 'form',
+              url: "https://office1.buildahome.in/API/update_inspection_request_status",
+              fields: {'id': requestId.toString(), 'status': 'completed'},
+              clientIdField: 'client_upload_id',
+              clientId: bil77StatusId,
+            ),
+          ],
+        );
+      }
+      if (!await OfflineUploads.instance.isOnline()) {
+        await bil77Queue(reportDone: false);
+        Navigator.of(context, rootNavigator: true).pop();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text(offlineQueuedMessage)),
+          );
+        }
+        return;
+      }
+      _bil77QueueInspection = bil77Queue;
       uploadRequest.fields['created_by_user_id'] = (int.tryParse(userId) ?? userId).toString();
       uploadRequest.fields['project_id'] = projectId;
       uploadRequest.fields['note'] = 'Inspection Report for Request #$requestId - ${request['category'] ?? ''}';
@@ -1928,14 +1976,28 @@ class _ViewInspectionRequestsPageState extends State<ViewInspectionRequestsPage>
       
       uploadRequest.files.add(await http.MultipartFile.fromPath('attachment', filePath));
       
-      final streamedResponse = await uploadRequest.send();
-      final response = await http.Response.fromStream(streamedResponse);
+      http.Response response;
+      try {
+        final streamedResponse = await uploadRequest.send();
+        response = await http.Response.fromStream(streamedResponse);
+      } catch (e) {
+        if (!isConnectionError(e) || _bil77QueueInspection == null) rethrow;
+        await _bil77QueueInspection!(reportDone: false);
+        Navigator.of(context, rootNavigator: true).pop();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text(offlineQueuedMessage)),
+          );
+        }
+        return;
+      }
 
       Navigator.of(context, rootNavigator: true).pop(); // Close loader
 
       if (response.statusCode == 200 || response.statusCode == 201) {
         // Update request status to completed
-        await _updateRequestStatus(requestId, 'completed');
+        _bil77InspectionReportDone = true;
+        await _updateRequestStatus(requestId, 'completed', clientUploadId: bil77StatusId);
         
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1985,13 +2047,14 @@ class _ViewInspectionRequestsPageState extends State<ViewInspectionRequestsPage>
     }
   }
 
-  Future<void> _updateRequestStatus(int requestId, String status) async {
+  Future<void> _updateRequestStatus(int requestId, String status, {String? clientUploadId}) async {
     try {
       final response = await http.post(
         Uri.parse("https://office1.buildahome.in/API/update_inspection_request_status"),
         body: {
           'id': requestId.toString(),
           'status': status,
+          'client_upload_id': clientUploadId ?? newOfflineId(),
         },
       ).timeout(const Duration(seconds: 20));
 
@@ -2006,6 +2069,11 @@ class _ViewInspectionRequestsPageState extends State<ViewInspectionRequestsPage>
     } catch (e) {
       print('[InspectionRequest] Error updating status: $e');
       // Don't throw - we still want to show success if report upload succeeded
+      if (isConnectionError(e) && _bil77QueueInspection != null && _bil77InspectionReportDone) {
+        try {
+          await _bil77QueueInspection!(reportDone: true);
+        } catch (_) {}
+      }
     }
   }
 

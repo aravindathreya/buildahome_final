@@ -15,6 +15,8 @@ import '../chat_v1_theme.dart';
 import '../chat_v1_utils.dart';
 import '../widgets/chat_v1_common.dart';
 import '../../user_facing_error.dart';
+import '../../services/offline/offline_upload_queue.dart';
+import '../../services/offline/offline_chat_steps.dart';
 import 'chat_v1_create_doc_sheet.dart';
 
 class ChatV1DocThreadScreen extends StatefulWidget {
@@ -290,10 +292,13 @@ class _ChatV1DocThreadScreenState extends State<ChatV1DocThreadScreen> {
     if ((text.isEmpty && !hasFile) || doc == null || _sending) return;
     if (ChatV1Controller.instance.docReadOnly) return;
     setState(() => _sending = true);
+    final bil77Body =
+        text.isNotEmpty ? text : (hasFile ? 'Uploaded: $fileName' : '');
+    final bil77MsgClientId = newOfflineId();
+    String? bil77UploadedUrl;
+    String? bil77UploadedName;
     try {
-      final body = text.isNotEmpty
-          ? text
-          : (hasFile ? 'Uploaded: $fileName' : '');
+      final body = bil77Body;
       List<Map<String, dynamic>>? attachments;
       if (hasFile) {
         final upload = await _api.uploadDiscussionAttachment(
@@ -304,6 +309,8 @@ class _ChatV1DocThreadScreenState extends State<ChatV1DocThreadScreen> {
         final name =
             (upload?['filename'] ?? upload?['file_name'] ?? fileName).toString();
         if (url.isEmpty) throw ChatV1ApiException('File upload failed');
+        bil77UploadedUrl = url;
+        bil77UploadedName = name;
         final contentType = name.toLowerCase().endsWith('.pdf')
             ? 'application/pdf'
             : (name.toLowerCase().endsWith('.png')
@@ -325,6 +332,7 @@ class _ChatV1DocThreadScreenState extends State<ChatV1DocThreadScreen> {
         doc.id,
         body: body,
         attachments: attachments,
+        clientMessageId: hasFile ? bil77MsgClientId : null,
       );
       if (!mounted) return;
       _composer.clear();
@@ -352,6 +360,43 @@ class _ChatV1DocThreadScreenState extends State<ChatV1DocThreadScreen> {
         }
       });
     } catch (e) {
+      // BIL-77: no network -> save the file message and send it later.
+      if (hasFile && await offlineShouldQueue(e)) {
+        try {
+          final steps = await buildDocMessageSteps(
+            docId: doc.id,
+            body: bil77Body,
+            file: OfflineChatFile(
+              name: fileName,
+              bytes: fileBytes,
+              size: fileBytes.length,
+              contentType: fileName.toLowerCase().endsWith('.pdf')
+                  ? 'application/pdf'
+                  : (fileName.toLowerCase().endsWith('.png')
+                      ? 'image/png'
+                      : (fileName.toLowerCase().endsWith('.jpg') ||
+                              fileName.toLowerCase().endsWith('.jpeg')
+                          ? 'image/jpeg'
+                          : 'application/octet-stream')),
+              uploadedUrl: bil77UploadedUrl,
+              uploadedName: bil77UploadedName,
+            ),
+            clientMessageId: bil77MsgClientId,
+          );
+          await OfflineUploads.instance.enqueue(
+            kind: 'doc_message',
+            title: 'DOC file: ' + fileName,
+            steps: steps,
+          );
+          if (!mounted) return;
+          _composer.clear();
+          setState(() => _sending = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text(offlineQueuedMessage)),
+          );
+          return;
+        } catch (_) {}
+      }
       if (!mounted) return;
       setState(() => _sending = false);
       ScaffoldMessenger.of(context).showSnackBar(

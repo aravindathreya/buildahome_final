@@ -813,23 +813,27 @@ class ChatV1Controller extends ChangeNotifier {
 
   Future<void> _applyClientDocTasks(List<Map<String, dynamic>> rows) async {
     final docs = rows.map(ChatV1DocRequest.fromJson).toList();
-    final previousUnreadCount = docUnreadMessageCount;
     docUnreadMessageCount = docs.fold<int>(
       0,
       (sum, doc) => sum + doc.unreadCount,
     );
-    final unreadDelta = docUnreadMessageCount - previousUnreadCount;
-    if (unreadDelta != 0) {
-      channels = [
-        for (final item in channels)
-          if (_isDocChannel(item))
-            item.copyWith(
-              unread: (item.unread + unreadDelta).clamp(0, 1 << 30).toInt(),
-            )
-          else
-            item,
-      ];
-    }
+    // The conversation list already returns the DOC channel badge (the same
+    // per-viewer DOC unread total). Never ADD the DOC total on top of it: that
+    // doubled the badge (8 -> 16) and flipped on every reload. Set the badge to
+    // one value so repeated loads / refreshes are idempotent.
+    channels = [
+      for (final item in channels)
+        if (_isDocChannel(item))
+          item.copyWith(
+            unread: resolveDocChannelUnread(
+              serverChannelUnread: item.unread,
+              docsUnreadTotal: docUnreadMessageCount,
+              docsLoaded: docs.isNotEmpty,
+            ),
+          )
+        else
+          item,
+    ];
     if (!await _viewerIsClient()) {
       docTasks = [];
       return;

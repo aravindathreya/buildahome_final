@@ -22,6 +22,7 @@ import '../widgets/location_required_dialog.dart';
 import '../widgets/site_proof_partial_delivery_dialogs.dart';
 import '../widgets/themed_scaffold.dart';
 import '../user_facing_error.dart';
+import '../services/offline/offline_upload_queue.dart';
 
 enum _WizardPhase { select, evidence, success }
 
@@ -1238,6 +1239,13 @@ class _MultiMaterialSiteProofScreenState
       for (final m in mediaItems) {
         m.uploaded = true;
       }
+    } on OfflineUploadQueued {
+      // BIL-77: saved on the phone; don't upload again on submit.
+      for (final m in mediaItems) {
+        m.uploaded = true;
+      }
+      if (!mounted) return;
+      _snack(offlineQueuedMessage);
     } catch (e) {
       if (!mounted) return;
       _snack(
@@ -1265,6 +1273,13 @@ class _MultiMaterialSiteProofScreenState
       for (final m in mediaItems) {
         m.uploaded = true;
       }
+    } on OfflineUploadQueued {
+      // BIL-77: saved on the phone; don't upload again on submit.
+      for (final m in mediaItems) {
+        m.uploaded = true;
+      }
+      if (!mounted) return;
+      _snack(offlineQueuedMessage);
     } catch (e) {
       if (!mounted) return;
       _snack(

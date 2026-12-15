@@ -19,6 +19,9 @@ class TentativeHandoverCard extends StatefulWidget {
   final String? percentLabel;
   final String? delayLabel;
   final String? plannedLabel;
+  final int delayCount;
+  final int totalDelayDays;
+  final VoidCallback? onDelaysTap;
   final Widget? trailingAction;
   final VoidCallback? onTap;
 
@@ -31,6 +34,9 @@ class TentativeHandoverCard extends StatefulWidget {
     this.percentLabel,
     this.delayLabel,
     this.plannedLabel,
+    this.delayCount = 0,
+    this.totalDelayDays = 0,
+    this.onDelaysTap,
     this.trailingAction,
     this.onTap,
   });
@@ -277,7 +283,90 @@ class _TentativeHandoverCardState extends State<TentativeHandoverCard> {
                 Expanded(child: _CounterCell(value: seconds, label: 'Sec')),
               ],
             ),
+          if (widget.delayCount > 0 || widget.totalDelayDays > 0) ...[
+            const SizedBox(height: 12),
+            _buildDelayBanner(),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildDelayBanner() {
+    final dark = AppTheme.isDark;
+    const amber = Color(0xFFFBBF24);
+    const amberDark = Color(0xFFB45309);
+    const amberBorder = Color(0xFFD97706);
+
+    return GestureDetector(
+      onTap: widget.onDelaysTap ?? widget.onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: dark
+                ? const [Color(0xFF2B2118), Color(0xFF1F1918)]
+                : const [Color(0xFFFFFBEB), Color(0xFFFEF3C7)],
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+          ),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: amberBorder.withValues(alpha: dark ? 0.45 : 0.38),
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: (dark ? amber : amberBorder)
+                    .withValues(alpha: dark ? 0.14 : 0.12),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Icon(
+                Icons.event_busy_rounded,
+                color: dark ? amber : amberDark,
+                size: 19,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.delayCount > 0
+                        ? '${widget.delayCount} ${widget.delayCount == 1 ? 'Delay' : 'Delays'}'
+                        : 'Project Delay',
+                    style: TextStyle(
+                      color: AppTheme.darkTextPrimary,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      height: 1.2,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Total delay: +${widget.totalDelayDays} ${_dayWord(widget.totalDelayDays)}',
+                    style: TextStyle(
+                      color: AppTheme.darkTextSecondary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Icon(
+              Icons.chevron_right_rounded,
+              color: AppTheme.darkTextSecondary,
+              size: 20,
+            ),
+          ],
+        ),
       ),
     );
   }

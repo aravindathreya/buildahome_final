@@ -13,6 +13,7 @@ import 'services/camera_permission.dart';
 import 'projects.dart';
 import 'widgets/skeleton_loader.dart';
 import 'user_facing_error.dart';
+import 'services/offline/offline_upload_queue.dart';
 
 class RequestDrawingLayout extends StatefulWidget {
   @override
@@ -1523,6 +1524,7 @@ class _ViewRequestsPageState extends State<ViewRequestsPage> {
   int _loadRequestId = 0;
   String? _userRole;
   bool _isUploading = false;
+  Future<void> Function({required bool uploadDone})? _bil77QueueDrawing;
 
   @override
   void initState() {
@@ -2442,6 +2444,49 @@ class _ViewRequestsPageState extends State<ViewRequestsPage> {
       // Upload drawing file
       final uri = Uri.parse('https://office1\.buildahome.in/API/upload_drawing_for_request');
       final uploadRequest = http.MultipartRequest('POST', uri);
+      final bil77Id = newOfflineId();
+      final bil77StatusId = newOfflineId();
+      uploadRequest.fields['client_upload_id'] = bil77Id;
+      Future<void> bil77Queue({required bool uploadDone}) async {
+        await OfflineUploads.instance.enqueue(
+          kind: 'drawing_request',
+          title: 'Drawing upload',
+          steps: [
+            if (!uploadDone)
+              OfflineStep(
+                encoding: 'multipart',
+                url: 'https://office1\.buildahome.in/API/upload_drawing_for_request',
+                fields: {
+                  'request_id': requestId,
+                  'project_id': projectId,
+                  'uploaded_by': userId,
+                },
+                files: [OfflineFilePart(field: 'drawing_file', path: filePath)],
+                success: '2xx_not_false',
+                clientIdField: 'client_upload_id',
+                clientId: bil77Id,
+              ),
+            OfflineStep(
+              encoding: 'form',
+              url: "https://office1\.buildahome.in/API/update_drawing_request_status",
+              fields: {'request_id': requestId, 'status': 'completed'},
+              clientIdField: 'client_upload_id',
+              clientId: bil77StatusId,
+            ),
+          ],
+        );
+      }
+      _bil77QueueDrawing = bil77Queue;
+      if (!await OfflineUploads.instance.isOnline()) {
+        await bil77Queue(uploadDone: false);
+        Navigator.of(context, rootNavigator: true).pop();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text(offlineQueuedMessage)),
+          );
+        }
+        return;
+      }
       
       uploadRequest.fields['request_id'] = requestId;
       uploadRequest.fields['project_id'] = projectId;
@@ -2449,8 +2494,21 @@ class _ViewRequestsPageState extends State<ViewRequestsPage> {
       
       uploadRequest.files.add(await http.MultipartFile.fromPath('drawing_file', filePath));
       
-      final streamedResponse = await uploadRequest.send();
-      final response = await http.Response.fromStream(streamedResponse);
+      http.Response response;
+      try {
+        final streamedResponse = await uploadRequest.send();
+        response = await http.Response.fromStream(streamedResponse);
+      } catch (e) {
+        if (!isConnectionError(e) || _bil77QueueDrawing == null) rethrow;
+        await _bil77QueueDrawing!(uploadDone: false);
+        Navigator.of(context, rootNavigator: true).pop();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text(offlineQueuedMessage)),
+          );
+        }
+        return;
+      }
 
       Navigator.of(context, rootNavigator: true).pop(); // Close loader
 
@@ -2458,7 +2516,7 @@ class _ViewRequestsPageState extends State<ViewRequestsPage> {
         final decoded = jsonDecode(response.body);
         if (decoded['success'] == true) {
           // Update request status to completed
-          await _updateRequestStatus(requestId, 'completed');
+          await _updateRequestStatus(requestId, 'completed', clientUploadId: bil77StatusId);
           
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -2511,13 +2569,14 @@ class _ViewRequestsPageState extends State<ViewRequestsPage> {
     }
   }
 
-  Future<void> _updateRequestStatus(String requestId, String status) async {
+  Future<void> _updateRequestStatus(String requestId, String status, {String? clientUploadId}) async {
     try {
       final response = await http.post(
         Uri.parse("https://office1\.buildahome.in/API/update_drawing_request_status"),
         body: {
           'request_id': requestId,
           'status': status,
+          'client_upload_id': clientUploadId ?? newOfflineId(),
         },
       ).timeout(const Duration(seconds: 20));
 
@@ -2531,6 +2590,11 @@ class _ViewRequestsPageState extends State<ViewRequestsPage> {
       }
     } catch (e) {
       print('[RequestDrawing] Error updating status: $e');
+      if (isConnectionError(e) && _bil77QueueDrawing != null) {
+        try {
+          await _bil77QueueDrawing!(uploadDone: true);
+        } catch (_) {}
+      }
       // Don't throw - we still want to show success if upload succeeded
     }
   }

@@ -19,6 +19,7 @@ import 'services/data_provider.dart';
 import 'widgets/themed_scaffold.dart';
 import 'AddDailyUpdate.dart'; // For FullScreenImage if needed, or I can implement it here
 import 'user_facing_error.dart';
+import 'services/offline/offline_upload_queue.dart';
 
 class NotesAndComments extends StatefulWidget {
   const NotesAndComments({super.key});
@@ -236,7 +237,10 @@ class NotesAndCommentsState extends State<NotesAndComments> {
     });
   }
 
+  int _bil77QueuedNotes = 0;
+
   Future<void> _postNote() async {
+    _bil77QueuedNotes = 0;
     
     final prefs = await SharedPreferences.getInstance();
     final currentProjectId = prefs.getString('project_id');
@@ -264,7 +268,7 @@ class NotesAndCommentsState extends State<NotesAndComments> {
         await showDialog(
           context: context,
           builder: (BuildContext context) {
-            return ShowAlert("Note added successfully", false);
+            return ShowAlert(_bil77QueuedNotes > 0 ? offlineQueuedMessage : "Note added successfully", false);
           },
         );
         message.clear();
@@ -297,7 +301,40 @@ class NotesAndCommentsState extends State<NotesAndComments> {
     print("userId: $userId");
     print("message: ${message.text}");
     final url = Uri.parse("https://office1.buildahome.in/API/post_comment");
-    final response = await http.post(url, body: {'project_id': currentProjectId!, 'user_id': userId!, 'note': message.text});
+    final bil77CommentId = newOfflineId();
+    http.Response response;
+    try {
+      if (!await OfflineUploads.instance.isOnline()) {
+        throw const SocketException('offline');
+      }
+      response = await http.post(url, body: {'project_id': currentProjectId!, 'user_id': userId!, 'note': message.text, 'client_upload_id': bil77CommentId});
+    } catch (e) {
+      if (!isConnectionError(e) && e is! SocketException) rethrow;
+      await OfflineUploads.instance.enqueue(
+        kind: 'note',
+        title: 'Note / comment',
+        steps: [
+          OfflineStep(
+            encoding: 'form',
+            url: "https://office1.buildahome.in/API/post_comment",
+            fields: {'project_id': currentProjectId!, 'user_id': userId!, 'note': message.text},
+            clientIdField: 'client_upload_id',
+            clientId: bil77CommentId,
+          ),
+          if (filePath != null)
+            OfflineStep(
+              encoding: 'multipart',
+              url: "https://office1.buildahome.in/API/notes_picture_uplpoad",
+              fields: {'note_id': '{{s0.note_id}}'},
+              files: [OfflineFilePart(field: 'file', path: filePath)],
+              success: '2xx_not_false',
+              clientIdField: 'client_upload_id',
+            ),
+        ],
+      );
+      _bil77QueuedNotes++;
+      return;
+    }
     print("response: ${response.body}");
     if (response.statusCode != 200) {
       throw Exception('Server returned ${response.statusCode}');
@@ -305,10 +342,11 @@ class NotesAndCommentsState extends State<NotesAndComments> {
 
     print("post single note: ${response.body}");
 
+    dynamic noteId;
     if (filePath != null) {
       try {
         final responseBody = jsonDecode(response.body);
-        final noteId = responseBody['note_id'];
+        noteId = responseBody['note_id'];
         
         if (noteId != null) {
           final uri = Uri.parse("https://office1.buildahome.in/API/notes_picture_uplpoad");
@@ -319,6 +357,25 @@ class NotesAndCommentsState extends State<NotesAndComments> {
         }
       } catch (e) {
         debugPrint('Failed to upload attachment: $e');
+        if (noteId != null && isConnectionError(e)) {
+          try {
+            await OfflineUploads.instance.enqueue(
+              kind: 'note_file',
+              title: 'Note attachment',
+              steps: [
+                OfflineStep(
+                  encoding: 'multipart',
+                  url: "https://office1.buildahome.in/API/notes_picture_uplpoad",
+                  fields: {'note_id': noteId.toString()},
+                  files: [OfflineFilePart(field: 'file', path: filePath)],
+                  success: '2xx_not_false',
+                  clientIdField: 'client_upload_id',
+                ),
+              ],
+            );
+            _bil77QueuedNotes++;
+          } catch (_) {}
+        }
         // We don't throw here to allow the process to continue even if attachment fails
         // but since we are in a loop, maybe we should? The user said "it should post even without attachment".
       }

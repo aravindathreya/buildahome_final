@@ -846,3 +846,19 @@ DateTime? parseChatDateTime(dynamic value) {
   }
   return DateTime.tryParse('${raw}Z') ?? DateTime.tryParse(raw);
 }
+
+
+/// Single source of truth for the "Update and Doc" channel unread badge.
+///
+/// The conversation list already carries the DOC total for this viewer, and so
+/// does the DOC list. They describe the SAME messages, so the badge must be one
+/// of them, never their sum. [docsUnreadTotal] wins when the DOC list loaded
+/// (it is refreshed after reads); otherwise keep what the server list said.
+int resolveDocChannelUnread({
+  required int serverChannelUnread,
+  required int docsUnreadTotal,
+  required bool docsLoaded,
+}) {
+  final value = docsLoaded ? docsUnreadTotal : serverChannelUnread;
+  return value < 0 ? 0 : value;
+}

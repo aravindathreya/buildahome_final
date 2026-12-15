@@ -33,6 +33,8 @@ import 'chat_v1_group_info_screen.dart';
 import 'chat_v1_task_details_sheet.dart';
 import '../../Dpr.dart';
 import '../../user_facing_error.dart';
+import '../../services/offline/offline_upload_queue.dart';
+import '../../services/offline/offline_chat_steps.dart';
 
 /// The visible conversation must retain the same confirmed metadata as its cache.
 /// Partial socket/upload events can omit mentions without revoking existing tags.
@@ -1297,13 +1299,16 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     final mentionedUserIds = _mentionDraft.mentionedUserIds;
     _composer.clear();
     _stopMyTyping();
+    final parentId = int.tryParse(replyParentId ?? '');
+    final bil77MsgClientId = newOfflineId();
+    var bil77Uploaded = false;
+    var url = '';
+    var name = fileName ?? '';
+    String? bil77CreatedId;
     try {
-      final parentId = int.tryParse(replyParentId ?? '');
       // Upload the file BEFORE creating the message. Creating first left a
       // permanent text-only "Uploaded: <name>" message when the upload then
       // failed (expired session, network, timeout) with no file behind it.
-      var url = '';
-      var name = fileName ?? '';
       if (hasFile) {
         final upload = await _api.uploadDiscussionAttachment(
           bytes: fileBytes,
@@ -1317,6 +1322,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
         if (url.isEmpty) {
           throw ChatV1ApiException('File upload failed. Please try again.');
         }
+        bil77Uploaded = true;
       }
       // Persist once through REST. A socket ACK can be lost after the server
       // has committed; retrying that write over REST would create a duplicate.
@@ -1326,7 +1332,10 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
         body: body,
         parentMessageId: parentId,
         mentionedUserIds: mentionedUserIds,
+        clientMessageId: hasFile ? bil77MsgClientId : null,
       );
+      bil77CreatedId =
+          (created['id'] ?? created['message_id'])?.toString();
 
       var mapped =
           ChatV1Mapper.messageFromJson(created, currentUserId: _userId);
@@ -1414,8 +1423,42 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       if (!mounted) return;
       await _appendOwnMessage(mapped);
       setState(() => _sending = false);
+
     } catch (e) {
-      if (!mounted) return;
+      // BIL-77: no network -> save the file send and finish it later.
+      if (hasFile && await offlineShouldQueue(e)) {
+        try {
+          final steps = await buildChatMessageSteps(
+            conversationId: _conversationId,
+            body: body,
+            parentMessageId: parentId,
+            mentionedUserIds: mentionedUserIds,
+            files: [
+              OfflineChatFile(
+                name: fileName,
+                bytes: fileBytes,
+                size: fileBytes.length,
+                contentType: _guessContentType(bil77Uploaded ? name : fileName),
+                uploadedUrl: bil77Uploaded ? url : null,
+                uploadedName: bil77Uploaded ? name : null,
+              ),
+            ],
+            existingMessageId: bil77CreatedId,
+            clientMessageId: bil77MsgClientId,
+          );
+          await OfflineUploads.instance.enqueue(
+            kind: 'chat_message',
+            title: 'Chat file: ' + fileName,
+            steps: steps,
+          );
+          if (!mounted) return;
+          setState(() => _sending = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text(offlineQueuedMessage)),
+          );
+          return;
+        } catch (_) {}
+      }      if (!mounted) return;
       setState(() => _sending = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(userFacingError(e))),
@@ -1557,11 +1600,19 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     _mentionDraft.updateText(_composer.text);
     final mentionedUserIds = _mentionDraft.mentionedUserIds;
 
+    final failed = <ChatV1PendingAttachment>[];
+    var bil77NetFail = false;
+    final bil77MsgClientId = newOfflineId();
+    String? bil77MessageId = _pendingLinkMessageId;
+    final bil77Body =
+        text.isNotEmpty ? text : 'Uploaded: ' + batch.first.name;
     try {
       // 1) Upload first; never create a message without its files.
-      final failed = <ChatV1PendingAttachment>[];
       for (final item in batch) {
         if (item.isUploaded) continue;
+        if (!await OfflineUploads.instance.isOnline()) {
+          throw const SocketException('offline');
+        }
         if (mounted) setState(() => item.uploading = true);
         try {
           final bytes = await _pendingBytes(item);
@@ -1581,12 +1632,17 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                   .toString();
           item.error = null;
         } catch (e) {
+          if (offlineIsNetworkFailure(e)) bil77NetFail = true;
           item.error = userFacingError(e);
           failed.add(item);
         } finally {
           item.uploading = false;
           if (mounted) setState(() {});
         }
+      }
+      if (failed.isNotEmpty &&
+          (bil77NetFail || !await OfflineUploads.instance.isOnline())) {
+        throw const SocketException('offline');
       }
       if (failed.isNotEmpty) {
         if (!mounted) return;
@@ -1608,7 +1664,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
             'file_size': item.size > 0 ? item.size : (item.bytes?.length ?? 0),
           },
       ];
-      final body = text.isNotEmpty ? text : 'Uploaded: ${batch.first.name}';
+      final body = bil77Body;
 
       // 2) Create the message once (or reuse it if only linking failed).
       var messageId = _pendingLinkMessageId;
@@ -1619,6 +1675,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
           body: body,
           parentMessageId: int.tryParse(replyParentId ?? ''),
           mentionedUserIds: mentionedUserIds,
+          clientMessageId: bil77MsgClientId,
         );
         var m = ChatV1Mapper.messageFromJson(created, currentUserId: _userId);
         if (replyParentId != null) {
@@ -1637,6 +1694,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
         }
         mapped = m;
         messageId = m.id;
+        bil77MessageId = messageId;
       }
 
       // 3) Link all uploaded files to that one message.
@@ -1742,6 +1800,51 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       if (!mounted) return;
       setState(() => _sending = false);
     } catch (e) {
+      // BIL-77: no network -> save the whole batch and send it later.
+      final bil77LinkId = bil77MessageId ?? _pendingLinkMessageId;
+      if ((bil77LinkId == null || bil77LinkId.isNotEmpty) &&
+          await offlineShouldQueue(e)) {
+        try {
+          final steps = await buildChatMessageSteps(
+            conversationId: _conversationId,
+            body: bil77Body,
+            parentMessageId: int.tryParse(replyParentId ?? ''),
+            mentionedUserIds: mentionedUserIds,
+            files: [
+              for (final item in batch)
+                OfflineChatFile(
+                  name: item.name,
+                  path: item.path,
+                  bytes: (item.path == null || item.path!.isEmpty)
+                      ? item.bytes
+                      : null,
+                  size: item.size,
+                  contentType: _guessContentType(item.uploadedName ?? item.name),
+                  uploadedUrl: item.uploadedUrl,
+                  uploadedName: item.uploadedName,
+                ),
+            ],
+            existingMessageId: bil77LinkId,
+            clientMessageId: bil77MsgClientId,
+          );
+          await OfflineUploads.instance.enqueue(
+            kind: 'chat_message',
+            title: 'Chat files: ' + batch.map((b) => b.name).join(', '),
+            steps: steps,
+          );
+          _composer.clear();
+          _stopMyTyping();
+          _pendingLinkMessageId = null;
+          _pendingLinkBody = null;
+          if (!mounted) return;
+          setState(() {
+            _pendingAttachments.removeWhere((a) => batch.contains(a));
+            _sending = false;
+          });
+          _snack(offlineQueuedMessage);
+          return;
+        } catch (_) {}
+      }
       if (!mounted) return;
       setState(() => _sending = false);
       _snack(userFacingError(e));

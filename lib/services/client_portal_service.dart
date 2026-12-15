@@ -4,6 +4,9 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../user_facing_error.dart';
+import 'offline/offline_upload_queue.dart';
+import 'offline/offline_upload_steps.dart';
+import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 
 class ClientPortalApiException implements Exception {
   final String message;
@@ -442,6 +445,21 @@ class ClientPortalService {
       );
     }
     final impersonation = await _impersonationQuery();
+    final bil77ClientId = newOfflineId();
+    Future<void> bil77Queue() => _bil77QueuePortalUpload(
+          path: path,
+          token: token,
+          fields: fields,
+          impersonation: impersonation,
+          files: [file],
+          fileField: fileField,
+          clientId: bil77ClientId,
+          kind: 'portal_document',
+          title: 'Document upload',
+        );
+    if (!await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+    }
 
     Object? lastError;
     for (final alias in _pathAliases(path)) {
@@ -461,6 +479,7 @@ class ClientPortalService {
           ...fields,
           ...impersonation,
           'api_token': token,
+          'client_upload_id': bil77ClientId,
         });
         request.files.add(
           await http.MultipartFile.fromPath(
@@ -479,6 +498,9 @@ class ClientPortalService {
       } catch (e) {
         lastError = e;
       }
+    }
+    if (await _bil77PortalOffline(lastError)) {
+      await bil77Queue();
     }
     _throwLastError(lastError, 'Upload failed');
   }
@@ -507,6 +529,26 @@ class ClientPortalService {
       );
     }
     final impersonation = await _impersonationQuery();
+    final bil77ClientId = newOfflineId();
+    Future<void> bil77Queue() => _bil77QueuePortalUpload(
+          path: path,
+          token: token,
+          fields: fields,
+          impersonation: impersonation,
+          files: files,
+          fileField: fileField,
+          clientId: bil77ClientId,
+          kind: path.contains('payment-proof')
+              ? 'payment_proof'
+              : 'portal_document',
+          title: path.contains('payment-proof')
+              ? 'Payment proof'
+              : 'Document upload',
+          timeoutSeconds: 600,
+        );
+    if (!await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+    }
 
     Object? lastError;
     for (final alias in _pathAliases(path)) {
@@ -526,6 +568,7 @@ class ClientPortalService {
           ...fields,
           ...impersonation,
           'api_token': token,
+          'client_upload_id': bil77ClientId,
         });
         for (final file in files) {
           request.files.add(
@@ -546,7 +589,58 @@ class ClientPortalService {
         lastError = e;
       }
     }
+    if (await _bil77PortalOffline(lastError)) {
+      await bil77Queue();
+    }
     _throwLastError(lastError, 'Upload failed');
+  }
+
+  // BIL-77: save a portal upload on the phone when there is no network.
+  Future<void> _bil77QueuePortalUpload({
+    required String path,
+    required String token,
+    required Map<String, String> fields,
+    required Map<String, String> impersonation,
+    required List<File> files,
+    required String fileField,
+    required String clientId,
+    required String kind,
+    required String title,
+    int timeoutSeconds = 300,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _uri(path, query: impersonation.isEmpty ? null : impersonation, apiToken: token),
+    );
+    request.headers.addAll(await _headers(apiToken: token, multipart: true));
+    request.fields.addAll({...fields, ...impersonation, 'api_token': token});
+    await OfflineUploads.instance.enqueue(
+      kind: kind,
+      title: title,
+      steps: [
+        offlineMultipartStep(
+          request,
+          [
+            for (final f in files)
+              OfflineFileSource(f.path,
+                  field: fileField,
+                  filename: f.path.split(Platform.pathSeparator).last),
+          ],
+          success: '2xx_not_false',
+          timeoutSeconds: timeoutSeconds,
+        )..clientId = clientId,
+      ],
+    );
+    throw const OfflineUploadQueued('portal');
+  }
+
+  Future<bool> _bil77PortalOffline(Object? lastError) async {
+    if (lastError is ClientPortalApiException) return false;
+    if (lastError != null &&
+        (isConnectionError(lastError) || offlineIsNetworkFailure(lastError))) {
+      return true;
+    }
+    return !await OfflineUploads.instance.isOnline();
   }
 
   // ── Reads ─────────────────────────────────────────────────────────────────
@@ -941,6 +1035,22 @@ class ClientPortalService {
         statusCode: 401,
       );
     }
+    final bil77ClientId = newOfflineId();
+    final bil77Impersonation = await _impersonationQuery();
+    Future<void> bil77Queue() => _bil77QueuePortalUpload(
+          path: '/api/client_portal/site-inspection',
+          token: token,
+          fields: fields.map((k, v) => MapEntry(k, v.toString())),
+          impersonation: bil77Impersonation,
+          files: [siteCleanedProof],
+          fileField: 'site_cleaned_proof',
+          clientId: bil77ClientId,
+          kind: 'site_inspection',
+          title: 'Site inspection booking',
+        );
+    if (!await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+    }
     Object? lastError;
     for (final alias in _pathAliases('/api/client_portal/site-inspection')) {
       try {
@@ -955,6 +1065,7 @@ class ClientPortalService {
           request.fields[k] = v.toString();
         });
         request.fields['api_token'] = token;
+        request.fields['client_upload_id'] = bil77ClientId;
         request.files.add(
           await http.MultipartFile.fromPath(
             'site_cleaned_proof',
@@ -971,6 +1082,9 @@ class ClientPortalService {
       } catch (e) {
         lastError = e;
       }
+    }
+    if (await _bil77PortalOffline(lastError)) {
+      await bil77Queue();
     }
     _throwLastError(lastError, 'Could not submit site inspection');
   }

@@ -14,6 +14,7 @@ import 'services/indent_dimensions.dart';
 import 'widgets/searchable_select.dart';
 import 'widgets/full_screen_message.dart';
 import 'widgets/full_screen_progress.dart';
+import 'services/offline/offline_upload_queue.dart';
 
 class CreateIndentLayout extends StatelessWidget {
   @override
@@ -920,6 +921,29 @@ class CreateIndentState extends State<CreateIndent> {
         } catch (e) {
           print('[CreateIndent] File upload error: $e');
           // Continue even if file upload fails
+          if (isConnectionError(e) || !await OfflineUploads.instance.isOnline()) {
+            try {
+              await OfflineUploads.instance.enqueue(
+                kind: 'indent_file',
+                title: 'Indent attachment',
+                steps: [
+                  OfflineStep(
+                    encoding: 'multipart',
+                    url: "https://office.buildahome.in/API/indent_file_uplpoad",
+                    fields: {'indent_id': indentId.toString()},
+                    files: [OfflineFilePart(field: 'file', path: attachedFile.path)],
+                    success: 'indent_file',
+                    clientIdField: 'client_upload_id',
+                  ),
+                ],
+              );
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text(offlineQueuedMessage)),
+                );
+              }
+            } catch (_) {}
+          }
         }
       }
 

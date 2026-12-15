@@ -953,6 +953,8 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
   var updatePostedOnDate = " ";
   String? completed;
   double docDelayDays = 0;
+  int delayCount = 0;
+  int totalDelayDays = 0;
   int? totalDays;
   int? baseTotalDays;
   dynamic updateResponseBody;
@@ -1177,6 +1179,8 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       location = nextLocation;
       completed = nextCompletion;
       docDelayDays = dataProvider.clientDocDelayDays;
+      delayCount = dataProvider.clientDelayCount;
+      totalDelayDays = dataProvider.clientTotalDelayDays;
       totalDays = dataProvider.clientTotalDays;
       baseTotalDays = dataProvider.clientBaseTotalDays;
       blocked = nextBlocked;
@@ -3883,11 +3887,13 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     }
   }
 
-  Future<void> _openProjectTimeline() async {
+  Future<void> _openProjectTimeline({bool focusDelays = false}) async {
     if (_openingMenu) return;
     _openingMenu = true;
     try {
-      await _navigateToWidget(ProjectSituationShell.timeline());
+      await _navigateToWidget(
+        ProjectSituationShell.timeline(focusDelays: focusDelays),
+      );
     } finally {
       _openingMenu = false;
     }
@@ -3902,6 +3908,8 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     setState(() {
       completed = dataProvider.clientProjectCompletion;
       docDelayDays = dataProvider.clientDocDelayDays;
+      delayCount = dataProvider.clientDelayCount;
+      totalDelayDays = dataProvider.clientTotalDelayDays;
       totalDays = dataProvider.clientTotalDays;
       baseTotalDays = dataProvider.clientBaseTotalDays;
     });
@@ -3996,8 +4004,10 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
     final durationLabel =
         hasDuration ? '$percentLabel · $duration days' : null;
     final remaining = _remainingDays();
-    final delayLabel = docDelayDays > 0
-        ? '+${_wholeNumber(docDelayDays)} ${_dayWord(docDelayDays)} delay'
+    final effectiveDelayDays =
+        totalDelayDays > 0 ? totalDelayDays : docDelayDays.round();
+    final delayLabel = effectiveDelayDays > 0
+        ? '+$effectiveDelayDays ${_dayWord(effectiveDelayDays)} delayed'
         : null;
     final planned = baseTotalDays;
     final plannedLabel = delayLabel != null && planned != null && planned > 0
@@ -4012,8 +4022,11 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
         percentLabel: percentLabel,
         delayLabel: delayLabel,
         plannedLabel: plannedLabel,
+        delayCount: delayCount,
+        totalDelayDays: effectiveDelayDays,
+        onDelaysTap: () => _openProjectTimeline(focusDelays: true),
         trailingAction: mapAction,
-        onTap: _openProjectTimeline,
+        onTap: () => _openProjectTimeline(),
       );
     }
 

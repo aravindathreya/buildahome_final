@@ -633,6 +633,7 @@ class ChatV1Api {
     String contentType = 'text',
     int? parentMessageId,
     List<int>? mentionedUserIds,
+    String? clientMessageId,
   }) async {
     final data = await post(
       '$chatPrefix/conversations/$conversationId/messages',
@@ -641,6 +642,7 @@ class ChatV1Api {
         'content_type': contentType,
         if (parentMessageId != null) 'parent_message_id': parentMessageId,
         if (mentionedUserIds != null) 'mentioned_user_ids': mentionedUserIds,
+        if (clientMessageId != null) 'client_message_id': clientMessageId,
       },
     );
     if (data is Map) {
@@ -990,6 +992,7 @@ class ChatV1Api {
     required String body,
     List<Map<String, dynamic>>? attachments,
     List<int>? mentionedUserIds,
+    String? clientMessageId,
   }) async {
     final data = await post(
       '$chatPrefix/docs/$docId/messages',
@@ -999,6 +1002,7 @@ class ChatV1Api {
           'attachments': attachments,
         if (mentionedUserIds != null && mentionedUserIds.isNotEmpty)
           'mentioned_user_ids': mentionedUserIds,
+        if (clientMessageId != null) 'client_message_id': clientMessageId,
       },
     );
     if (data is Map) {

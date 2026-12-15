@@ -5,6 +5,11 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'offline/offline_upload_queue.dart';
+import 'offline/offline_upload_steps.dart';
+import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
+import '../user_facing_error.dart' show isConnectionError;
+
 class ProfilePictureService {
   static const String baseUrl = 'https://office.buildahome.in';
   static const String _prefsKey = 'profile_picture';
@@ -237,8 +242,36 @@ class ProfilePictureService {
       ),
     );
 
-    final streamed = await request.send().timeout(const Duration(seconds: 45));
-    final response = await http.Response.fromStream(streamed);
+    Future<void> bil77Queue() async {
+      await OfflineUploads.instance.enqueue(
+        kind: 'profile_picture',
+        title: 'Profile picture',
+        steps: [
+          offlineMultipartStep(
+            request,
+            [OfflineFileSource(imageFile.path, field: 'profile_picture', filename: filename)],
+            success: '2xx_not_false',
+            clientIdField: null,
+            userId: userId,
+          ),
+        ],
+      );
+      throw const OfflineUploadQueued('profile');
+    }
+
+    if (!await OfflineUploads.instance.isOnline()) {
+      await bil77Queue();
+    }
+    final http.Response response;
+    try {
+      final streamed = await request.send().timeout(const Duration(seconds: 45));
+      response = await http.Response.fromStream(streamed);
+    } catch (e) {
+      if (isConnectionError(e) || offlineIsNetworkFailure(e)) {
+        await bil77Queue();
+      }
+      rethrow;
+    }
 
     Map<String, dynamic>? body;
     try {

@@ -12,11 +12,13 @@ import 'widgets/project_situation_switcher.dart';
 class ProjectSituationShell extends StatefulWidget {
   final ProjectSituationTab initialTab;
   final String? salesSopId;
+  final bool focusDelays;
 
   const ProjectSituationShell({
     super.key,
     this.initialTab = ProjectSituationTab.focus,
     this.salesSopId,
+    this.focusDelays = false,
   });
 
   /// Convenience entry points used by menus / dashboards.
@@ -29,8 +31,9 @@ class ProjectSituationShell extends StatefulWidget {
         initialTab: ProjectSituationTab.status,
       );
 
-  static Widget timeline() => const ProjectSituationShell(
+  static Widget timeline({bool focusDelays = false}) => ProjectSituationShell(
         initialTab: ProjectSituationTab.timeline,
+        focusDelays: focusDelays,
       );
 
   static Widget schedule() => const ProjectSituationShell(
@@ -215,6 +218,7 @@ class _ProjectSituationShellState extends State<ProjectSituationShell> {
         return ProjectTimelineScreen(
           key: _timelineKey,
           embedded: true,
+          focusDelays: widget.focusDelays,
         );
       case ProjectSituationTab.schedule:
         return ProjectTimelineScreen.fullSchedule(

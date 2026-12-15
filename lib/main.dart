@@ -15,6 +15,8 @@ import 'services/screen_capture_policy.dart';
 import 'services/session_manager.dart';
 import 'services/theme_service.dart';
 import 'widgets/theme_tree_refresher.dart';
+import 'services/offline/offline_upload_queue.dart';
+import 'widgets/offline_upload_banner.dart';
 
 export 'app_navigator.dart';
 
@@ -26,6 +28,7 @@ Future<void> main() async {
   GestureBinding.instance.resamplingEnabled = true;
   await ScreenCapturePolicy.apply();
   await PushNotificationService.instance.initialize();
+  await OfflineUploads.instance.start();
   runApp(App());
 }
 
@@ -68,6 +71,7 @@ class _AppState extends State<App> with WidgetsBindingObserver {
       SessionManager.instance.validateSessionIfLoggedIn();
       unawaited(NotificationPermissionController.instance.promptOnAppOpen());
       NotificationPermissionController.instance.refresh();
+      OfflineUploads.instance.onAppResumed();
     }
   }
 
@@ -91,8 +95,10 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           // styles and throws when light and dark styles don't match.
           themeAnimationDuration: Duration.zero,
           builder: (context, child) {
-            return ThemeTreeRefresher(
-              child: child ?? const SizedBox.shrink(),
+            return OfflineUploadBannerHost(
+              child: ThemeTreeRefresher(
+                child: child ?? const SizedBox.shrink(),
+              ),
             );
           },
           scrollBehavior: const AppScrollBehavior(),
