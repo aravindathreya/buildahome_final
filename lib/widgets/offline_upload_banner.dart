@@ -1,15 +1,51 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../app_navigator.dart';
 import '../services/offline/offline_upload_navigator.dart';
 import '../services/offline/offline_upload_queue.dart';
 
+final ValueNotifier<bool> _offlineSheetOpen = ValueNotifier<bool>(false);
+int _offlineAuthScreenCount = 0;
+final ValueNotifier<int> _offlineAuthScreenDepth = ValueNotifier<int>(0);
+
+void _publishOfflineAuthDepth() {
+  final phase = SchedulerBinding.instance.schedulerPhase;
+  if (phase == SchedulerPhase.idle ||
+      phase == SchedulerPhase.postFrameCallbacks) {
+    _offlineAuthScreenDepth.value = _offlineAuthScreenCount;
+  } else {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _offlineAuthScreenDepth.value = _offlineAuthScreenCount;
+    });
+  }
+}
+
 /// Small floating status pill for queued uploads. Hidden when the queue is
-/// empty, so screens look exactly as before when nothing is waiting.
+/// empty, signed out, on login/auth screens, keyboard is open, or a queue
+/// sheet is open.
 class OfflineUploadBannerHost extends StatelessWidget {
   const OfflineUploadBannerHost({super.key, required this.child});
 
   final Widget child;
+
+  static void enterAuthScreen() {
+    _offlineAuthScreenCount++;
+    _publishOfflineAuthDepth();
+  }
+
+  static void leaveAuthScreen() {
+    if (_offlineAuthScreenCount > 0) {
+      _offlineAuthScreenCount--;
+    }
+    _publishOfflineAuthDepth();
+  }
+
+  @visibleForTesting
+  static void debugResetAuthSuppression() {
+    _offlineAuthScreenCount = 0;
+    _offlineAuthScreenDepth.value = 0;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -24,11 +60,25 @@ class OfflineUploadBannerHost extends StatelessWidget {
           child: SafeArea(
             top: false,
             child: AnimatedBuilder(
-              animation: OfflineUploads.instance,
+              animation: Listenable.merge([
+                _offlineSheetOpen,
+                _offlineAuthScreenDepth,
+              ]),
               builder: (context, _) {
-                final groups = OfflineUploads.instance.groups;
-                if (groups.isEmpty) return const SizedBox.shrink();
-                return _OfflinePill(groups: groups);
+                if (_offlineSheetOpen.value ||
+                    _offlineAuthScreenDepth.value > 0 ||
+                    _offlineAuthScreenCount > 0 ||
+                    MediaQuery.viewInsetsOf(context).bottom > 0) {
+                  return const SizedBox.shrink();
+                }
+                return AnimatedBuilder(
+                  animation: OfflineUploads.instance,
+                  builder: (context, _) {
+                    final groups = OfflineUploads.instance.groups;
+                    if (groups.isEmpty) return const SizedBox.shrink();
+                    return _OfflinePill(groups: groups);
+                  },
+                );
               },
             ),
           ),
@@ -98,10 +148,28 @@ class _OfflinePill extends StatelessWidget {
       color = const Color(0xFF1E7B34);
       icon = Icons.cloud_done_outlined;
     }
-    final singleNavigable = groups.length == 1 &&
-        OfflineUploadNavigator.resolve(groups.single).isValid;
+    OfflineGroup? pickPrimaryNavigable() {
+      for (final status in const [
+        OfflineStepStatus.failed,
+        OfflineStepStatus.uploading,
+        OfflineStepStatus.waiting,
+        OfflineStepStatus.uploaded,
+      ]) {
+        for (final g in groups) {
+          if (g.status == status &&
+              OfflineUploadNavigator.resolve(g).isValid) {
+            return g;
+          }
+        }
+      }
+      return null;
+    }
+
+    final primaryNavigable = pickPrimaryNavigable();
+    final showFailedClose = failed > 0;
     final showUploadedClose =
         failed == 0 && uploading == 0 && waiting == 0 && uploaded > 0;
+    final showClose = showFailedClose || showUploadedClose;
     return Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
@@ -116,17 +184,25 @@ class _OfflinePill extends StatelessWidget {
               InkWell(
                 borderRadius: BorderRadius.circular(20),
                 onTap: () {
-                  if (singleNavigable) {
-                    OfflineUploadNavigator.open(context, groups.single);
-                  } else {
-                    showOfflineUploadsSheet(context);
+                  if (primaryNavigable != null) {
+                    OfflineUploadNavigator.open(context, primaryNavigable);
+                  } else if (failed > 0) {
+                    for (final g in groups) {
+                      if (g.status == OfflineStepStatus.failed) {
+                        OfflineUploads.instance.retryGroup(g.groupId);
+                      }
+                    }
+                  } else if (waiting > 0) {
+                    OfflineUploads.instance.kick(force: true);
+                  } else if (showUploadedClose) {
+                    OfflineUploads.instance.clearUploaded();
                   }
                 },
                 child: Padding(
                   padding: EdgeInsets.fromLTRB(
                     14,
                     8,
-                    (showUploadedClose || singleNavigable) ? 6 : 14,
+                    showClose ? 6 : 14,
                     8,
                   ),
                   child: Row(
@@ -147,35 +223,24 @@ class _OfflinePill extends StatelessWidget {
                   ),
                 ),
               ),
-              if (singleNavigable)
-                InkWell(
-                  borderRadius: BorderRadius.circular(20),
-                  onTap: () => showOfflineUploadsSheet(context),
-                  child: Semantics(
-                    label: 'View upload queue',
-                    button: true,
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        4,
-                        8,
-                        showUploadedClose ? 4 : 10,
-                        8,
-                      ),
-                      child: const Icon(
-                        Icons.list_rounded,
-                        size: 16,
-                        color: Colors.white,
-                      ),
+              if (showClose)
+                Semantics(
+                  button: true,
+                  label:
+                      showFailedClose ? 'Dismiss failed uploads' : 'Dismiss',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(20),
+                    onTap: () {
+                      if (showFailedClose) {
+                        OfflineUploads.instance.clearFailed();
+                      } else {
+                        OfflineUploads.instance.clearUploaded();
+                      }
+                    },
+                    child: const Padding(
+                      padding: EdgeInsets.fromLTRB(4, 8, 10, 8),
+                      child: Icon(Icons.close, size: 16, color: Colors.white),
                     ),
-                  ),
-                ),
-              if (showUploadedClose)
-                InkWell(
-                  borderRadius: BorderRadius.circular(20),
-                  onTap: () => OfflineUploads.instance.clearUploaded(),
-                  child: const Padding(
-                    padding: EdgeInsets.fromLTRB(4, 8, 10, 8),
-                    child: Icon(Icons.close, size: 16, color: Colors.white),
                   ),
                 ),
             ],
@@ -186,10 +251,12 @@ class _OfflinePill extends StatelessWidget {
   }
 }
 
-Future<void> showOfflineUploadsSheet(BuildContext context) {
+Future<void> showOfflineUploadsSheet(BuildContext context) async {
   final navContext = globalNavigatorKey.currentContext ?? context;
-  if (Navigator.maybeOf(navContext) == null) return Future<void>.value();
-  return showModalBottomSheet<void>(
+  if (Navigator.maybeOf(navContext) == null) return;
+  _offlineSheetOpen.value = true;
+  try {
+    await showModalBottomSheet<void>(
     context: navContext,
     isScrollControlled: true,
     builder: (sheetContext) {
@@ -324,4 +391,7 @@ Future<void> showOfflineUploadsSheet(BuildContext context) {
       );
     },
   );
+  } finally {
+    _offlineSheetOpen.value = false;
+  }
 }

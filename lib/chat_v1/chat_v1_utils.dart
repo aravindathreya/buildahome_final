@@ -331,13 +331,28 @@ class ChatV1Utils {
 
   /// Make attachment/media paths loadable in Image.network / url_launcher.
   static String resolveMediaUrl(String path, {String? baseUrl}) {
-    final raw = path.trim();
+    var raw = path.trim();
     if (raw.isEmpty) return raw;
-    if (raw.startsWith('http://') ||
-        raw.startsWith('https://') ||
-        raw.startsWith('blob:') ||
-        raw.startsWith('data:')) {
+    // Unwrap accidental double-prefixed links like https://office.buildahome.in/Https://meet.google.com/...
+    final doublePrefix = RegExp(
+      r'^https?:\/\/office\.buildahome\.in\/+(https?:\/\/.+)$',
+      caseSensitive: false,
+    ).firstMatch(raw);
+    if (doublePrefix != null) {
+      raw = doublePrefix.group(1)!.trim();
+    }
+    final lower = raw.toLowerCase();
+    if (lower.startsWith('http://')) {
+      return 'http://${raw.substring(7)}';
+    }
+    if (lower.startsWith('https://')) {
+      return 'https://${raw.substring(8)}';
+    }
+    if (lower.startsWith('blob:') || lower.startsWith('data:')) {
       return raw;
+    }
+    if (lower.startsWith('www.') || lower.startsWith('meet.google.com/')) {
+      return 'https://$raw';
     }
     final base = (baseUrl ?? 'https://office.buildahome.in').replaceAll(
       RegExp(r'/+$'),

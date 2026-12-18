@@ -12,6 +12,7 @@ import 'task_display_title.dart';
 import 'indent_task_material.dart';
 import 'widgets/modern_task_card.dart';
 import 'widgets/searchable_select.dart';
+import 'services/offline/offline_upload_queue.dart';
 import 'user_facing_error.dart';
 
 class TasksLayout extends StatefulWidget {
@@ -301,18 +302,43 @@ class _CreateTaskPageState extends State<CreateTaskPage> {
         throw Exception('Invalid user ID');
       }
 
+      final noteText = noteController.text.trim();
+      final preview =
+          noteText.length > 40 ? '${noteText.substring(0, 40)}…' : noteText;
+      final fields = {
+        'user_id': userId,
+        'project_id': selectedProjectId.toString(),
+        'assigned_to': assignedToInt.toString(),
+        'status': selectedStatus,
+        'note': noteText,
+      };
       final uri = Uri.parse("https://office.buildahome.in/API/create_task");
-      final response = await http.post(
-        uri,
-        body: {
-          'user_id': userId,
-          'project_id': selectedProjectId.toString(),
-          'assigned_to': assignedToInt.toString(),
-          'status': selectedStatus,
-          'note': noteController.text.trim(),
-          'api_token': apiToken,
-        },
-      ).timeout(const Duration(seconds: 20));
+      final response = await OfflineUploads.instance.guard<http.Response>(
+        kind: 'create_task',
+        title: 'Create task: $preview',
+        send: () => http
+            .post(
+              uri,
+              body: {
+                ...fields,
+                'api_token': apiToken,
+              },
+            )
+            .timeout(const Duration(seconds: 20)),
+        steps: () async => [
+          OfflineStep(
+            encoding: 'form',
+            url: uri.toString(),
+            fields: {
+              ...fields,
+              'api_token': kOfflineTokenPlaceholder,
+            },
+            success: '2xx_not_false',
+            label: 'Create task',
+          ),
+        ],
+        nav: const {'kind': 'my_tasks'},
+      );
 
       if (response.statusCode == 200 || response.statusCode == 201) {
         final decoded = jsonDecode(response.body);
@@ -349,6 +375,24 @@ class _CreateTaskPageState extends State<CreateTaskPage> {
         }
       } else {
         throw Exception('Unable to create task (code ${response.statusCode})');
+      }
+    } on OfflineUploadQueued {
+      if (mounted) {
+        setState(() {
+          selectedProjectId = null;
+          selectedProjectName = null;
+          selectedUserId = null;
+          selectedUserName = null;
+          selectedStatus = 'pending';
+          noteController.clear();
+          isLoading = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(offlineQueuedMessage),
+            duration: Duration(seconds: 3),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
@@ -990,7 +1034,6 @@ class _ViewTasksPageState extends State<ViewTasksPage> {
   String? _selectedProjectId;
   String? _selectedProjectName;
   bool _showAssignedToMeOnly = false;
-  bool _showCreatedByMeOnly = false;
   
   // Accordion state - track which tasks have status change expanded
   Set<String> _expandedTaskIds = Set<String>();
@@ -1052,15 +1095,6 @@ class _ViewTasksPageState extends State<ViewTasksPage> {
         if (_showAssignedToMeOnly && _currentUserId != null) {
           final assignedTo = task['assigned_to']?.toString() ?? '';
           if (assignedTo != _currentUserId) {
-            return false;
-          }
-        }
-        
-        // Filter by created by me (check user_id field)
-        if (_showCreatedByMeOnly && _currentUserId != null) {
-          // Tasks might have user_id or created_by field
-          final userId = task['user_id']?.toString() ?? task['created_by']?.toString() ?? '';
-          if (userId != _currentUserId) {
             return false;
           }
         }
@@ -1389,56 +1423,6 @@ class _ViewTasksPageState extends State<ViewTasksPage> {
                                   : AppTheme.getTextSecondary(context),
                               fontSize: 12,
                               fontWeight: _showAssignedToMeOnly
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  // Created by Me Filter
-                  InkWell(
-                    onTap: () {
-                      setState(() {
-                        _showCreatedByMeOnly = !_showCreatedByMeOnly;
-                      });
-                      _applyFilters();
-                    },
-                    borderRadius: BorderRadius.circular(20),
-                    child: Container(
-                      padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: _showCreatedByMeOnly
-                            ? AppTheme.getPrimaryColor(context).withOpacity(0.2)
-                            : AppTheme.getBackgroundPrimary(context),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: _showCreatedByMeOnly
-                              ? AppTheme.getPrimaryColor(context)
-                              : AppTheme.getPrimaryColor(context).withOpacity(0.3),
-                          width: 1,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.create,
-                            size: 14,
-                            color: _showCreatedByMeOnly
-                                ? AppTheme.getPrimaryColor(context)
-                                : AppTheme.getTextSecondary(context),
-                          ),
-                          SizedBox(width: 6),
-                          Text(
-                            'Created by Me',
-                            style: TextStyle(
-                              color: _showCreatedByMeOnly
-                                  ? AppTheme.getPrimaryColor(context)
-                                  : AppTheme.getTextSecondary(context),
-                              fontSize: 12,
-                              fontWeight: _showCreatedByMeOnly
                                   ? FontWeight.w600
                                   : FontWeight.w500,
                             ),

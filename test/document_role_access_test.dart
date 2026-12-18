@@ -87,12 +87,12 @@ void main() {
       expect(seAgreement.view, isFalse);
     });
 
-    test('Client can view Final Area Statement in Architectural', () {
+    test('Client cannot view Final Area Statement in Architectural', () {
       final client = documentAccessForRole(
         role: 'Client',
         kind: ForMeDocKind.architecturalFinalAreaStatement,
       );
-      expect(client.view, isTrue);
+      expect(client.view, isFalse);
 
       final pm = documentAccessForRole(
         role: 'Project Manager',

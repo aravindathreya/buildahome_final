@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/data_provider.dart';
+import '../services/offline/offline_read_cache.dart';
+import '../user_facing_error.dart';
 import 'chat_v1_api.dart';
 import 'chat_v1_mapper.dart';
 import 'chat_v1_utils.dart';
@@ -102,6 +104,21 @@ class ChatProjectSummary {
     if (text.isEmpty || text.toLowerCase() == 'null') return null;
     return text;
   }
+
+  Map<String, dynamic> toJson() {
+    final openId = _string(conversation['id']);
+    final openTitle = _string(conversation['title']);
+    return {
+      'project_id': projectId,
+      if (salesSopId != null) 'sales_sop_id': salesSopId,
+      'unread_count': unread,
+      if (lastMessage != null) 'last_message': lastMessage,
+      if (lastActivity != null)
+        'last_message_at': lastActivity!.toIso8601String(),
+      if (openId != null) 'open_conversation_id': openId,
+      if (openTitle != null) 'open_conversation_title': openTitle,
+    };
+  }
 }
 
 /// Parsed `GET /api/v1/chat/project_summaries` payload.
@@ -155,6 +172,7 @@ class ChatProjectSummaryStore {
   Future<void>? _inFlight;
   Timer? _debounce;
   bool _endpointMissing = false;
+  bool _prewarmInFlight = false;
 
   Future<void> refresh({bool force = false}) {
     final running = _inFlight;
@@ -228,17 +246,119 @@ class ChatProjectSummaryStore {
     byKey.value = const {};
   }
 
+  Future<void> hydrateFromCache() async {
+    if (byKey.value.isNotEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    final role = (prefs.getString('role') ?? '').trim();
+    final userId =
+        (prefs.getString('userId') ?? prefs.getString('user_id') ?? '').trim();
+    if (role.isEmpty || role == 'Client' || userId.isEmpty) return;
+    final raw = await OfflineReadCache.instance.getChatSummaries(userId);
+    if (raw == null) return;
+    final parsed = ChatProjectSummaryPayload.parse(raw);
+    if (parsed == null) return;
+    byKey.value = parsed.byKey;
+    totalUnread.value = parsed.totalUnread;
+    final dp = DataProvider();
+    for (final summary in parsed.byKey.values) {
+      final sop = summary.salesSopId?.trim() ?? '';
+      if (sop.isNotEmpty && summary.projectId.isNotEmpty) {
+        dp.rememberSalesSopMapping(summary.projectId, sop);
+      }
+    }
+  }
+
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
     final role = (prefs.getString('role') ?? '').trim();
+    final userId =
+        (prefs.getString('userId') ?? prefs.getString('user_id') ?? '').trim();
     if (role.isEmpty || role == 'Client') return;
+    await hydrateFromCache();
     try {
       final payload = await _loadFromEndpoint() ?? await _loadFromConversations();
       byKey.value = payload.byKey;
       totalUnread.value = payload.totalUnread;
       _lastLoad = DateTime.now();
+      if (userId.isNotEmpty && payload.byKey.isNotEmpty) {
+        final seenProjects = <String>{};
+        final rows = <Map<String, dynamic>>[];
+        final sopMappings = <String, String>{};
+        final dp = DataProvider();
+        for (final summary in payload.byKey.values) {
+          if (seenProjects.add(summary.projectId)) {
+            rows.add(summary.toJson());
+          }
+          final sop = summary.salesSopId?.trim() ?? '';
+          if (sop.isNotEmpty && summary.projectId.isNotEmpty) {
+            sopMappings[summary.projectId] = sop;
+            dp.rememberSalesSopMapping(summary.projectId, sop);
+          }
+        }
+        unawaited(
+          OfflineReadCache.instance.putChatSummaries(userId, {
+            'total_unread': payload.totalUnread,
+            'projects': rows,
+          }),
+        );
+        if (sopMappings.isNotEmpty) {
+          unawaited(
+            OfflineReadCache.instance.putSalesSopMappings(userId, sopMappings),
+          );
+        }
+        unawaited(_prewarmTopProjects(userId, payload.byKey.values));
+      }
     } catch (e) {
       debugPrint('[ChatSummaries] refresh failed: $e');
+    }
+  }
+
+  Future<void> _prewarmTopProjects(
+    String userId,
+    Iterable<ChatProjectSummary> summaries,
+  ) async {
+    if (_prewarmInFlight) return;
+    _prewarmInFlight = true;
+    try {
+      final bySop = <String, ChatProjectSummary>{};
+      for (final s in summaries) {
+        final sop = (s.salesSopId ?? '').trim();
+        if (sop.isEmpty || sop.toLowerCase() == 'null') continue;
+        final existing = bySop[sop];
+        if (existing == null || s.activityAt.isAfter(existing.activityAt)) {
+          bySop[sop] = s;
+        }
+      }
+      final ranked = bySop.values.toList()
+        ..sort((a, b) => b.activityAt.compareTo(a.activityAt));
+
+      for (final summary in ranked.take(8)) {
+        final activeUserId =
+            (await ChatV1Api.instance.getUserId() ?? '').trim();
+        if (activeUserId != userId) break;
+        final sop = summary.salesSopId!.trim();
+        final cached = await OfflineReadCache.instance.getChatProject(userId, sop);
+        if (cached != null) continue;
+        try {
+          final rows = await ChatV1Api.instance.listConversations(
+            contextType: 'sales_sop',
+            contextId: sop,
+          );
+          if (rows.isEmpty) continue;
+          await OfflineReadCache.instance.putChatProject(userId, sop, {
+            'conversations': rows,
+            'tasks': const [],
+            'workflows': const [],
+            'members': const [],
+            'dms': const [],
+          });
+        } catch (e) {
+          if (isConnectionError(e)) break;
+        }
+      }
+    } catch (_) {
+    } finally {
+      _prewarmInFlight = false;
     }
   }
 

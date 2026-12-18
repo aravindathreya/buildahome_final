@@ -662,7 +662,6 @@ DocumentAccessRights _matrixAccess(ForMeDocRoleBucket bucket, ForMeDocKind kind)
 
     case ForMeDocKind.architecturalFinalAreaStatement:
       return pick(
-        client: v,
         architect: evu,
         siteEngineer: v,
         pcApc: v,
@@ -850,6 +849,7 @@ List<WorkflowDocumentCategory> filterDocumentCategoriesForRole(
       (clientMode && forMeDocRoleBucket(role) == ForMeDocRoleBucket.other);
 
   bool keepAreaStatement(WorkflowDocumentCategory category) {
+    if (isClientRole) return false;
     final blob =
         '${category.id} ${category.label} ${category.libraryGroupKey ?? ''} ${category.clientJourneyKey ?? ''}'
             .toLowerCase();

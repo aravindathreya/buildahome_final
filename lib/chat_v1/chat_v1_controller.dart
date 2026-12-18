@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/data_provider.dart';
+import '../services/offline/offline_read_cache.dart';
 import '../services/push/chat_push_grouper.dart';
 import '../services/push/chat_push_inbox.dart';
 import 'chat_v1_api.dart';
@@ -56,6 +57,7 @@ class ChatV1Controller extends ChangeNotifier {
   final Set<String> _seenMentionMessageIds = <String>{};
 
   bool loading = false;
+  bool showingOfflineCache = false;
   String? error;
 
   /// Client viewers do not see the local Project Tasks hub.
@@ -312,7 +314,10 @@ class ChatV1Controller extends ChangeNotifier {
     );
   }
 
-  Future<String?> resolveSalesSopId({String? override}) async {
+  Future<String?> resolveSalesSopId({
+    String? override,
+    String? erpProjectIdOverride,
+  }) async {
     if (override != null && override.isNotEmpty && override != 'null') {
       salesSopId = override;
       print('[ChatV1] Using provided sales_sop_id=$salesSopId');
@@ -323,7 +328,9 @@ class ChatV1Controller extends ChangeNotifier {
     final token = await _api.getApiToken();
     currentUserId = await _api.getUserId();
     currentUserName = await _api.getUserName();
-    final projectId = prefs.getString('project_id');
+    final explicitErp = (erpProjectIdOverride ?? '').trim();
+    final projectId =
+        explicitErp.isNotEmpty ? explicitErp : prefs.getString('project_id');
 
     if (token == null || token.isEmpty) {
       print('[ChatV1] Missing api_token; cannot resolve sales_sop_id');
@@ -469,6 +476,61 @@ class ChatV1Controller extends ChangeNotifier {
   /// ERP project id of the loaded project chat (null until loaded).
   String? get erpProjectId => _listsErpProjectId;
 
+  void clearSessionMemory() {
+    _projectLoadSeq++;
+    _clearProjectLists();
+    dms = [];
+    _messageCache.clear();
+    _messageCacheLru.clear();
+    _seenMentionMessageIds.clear();
+    salesSopId = null;
+    currentUserId = null;
+    currentUserName = null;
+    _listsErpProjectId = null;
+    docUnreadMessageCount = 0;
+    showingOfflineCache = false;
+    error = null;
+    loading = false;
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<List<ChatV1Message>?> hydrateMessagesFromDisk(
+    String conversationId, {
+    String? currentUserId,
+  }) async {
+    if (conversationId.isEmpty) return null;
+    final uid = ((currentUserId != null && currentUserId.isNotEmpty)
+            ? currentUserId
+            : (this.currentUserId ?? await _api.getUserId() ?? ''))
+        .trim();
+    if (uid.isEmpty) return null;
+    final rawRows = await OfflineReadCache.instance.getChatMessages(
+      uid,
+      conversationId,
+    );
+    if (rawRows == null || rawRows.isEmpty) return null;
+    final mapped = rawRows
+        .map((r) => ChatV1Mapper.messageFromJson(r, currentUserId: uid))
+        .toList()
+      ..sort((a, b) => a.sentAt.compareTo(b.sentAt));
+    putCachedMessages(conversationId, mapped);
+    return cachedMessages(conversationId);
+  }
+
+  Future<void> persistConversationMessages(
+    String conversationId,
+    List<Map<String, dynamic>> rawRows,
+  ) async {
+    if (conversationId.isEmpty) return;
+    final uid = (currentUserId ?? await _api.getUserId() ?? '').trim();
+    if (uid.isEmpty) return;
+    await OfflineReadCache.instance.putChatMessages(
+      uid,
+      conversationId,
+      rawRows,
+    );
+  }
+
   void _clearProjectLists() {
     channels = [];
     customGroups = [];
@@ -478,7 +540,22 @@ class ChatV1Controller extends ChangeNotifier {
     members = [];
   }
 
-  Future<void> loadProjectChat({String? salesSopIdOverride}) async {
+  static List<Map<String, dynamic>> _mapListFromBundle(
+    Map<String, dynamic>? bundle,
+    String key,
+  ) {
+    final raw = bundle?[key];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((row) => Map<String, dynamic>.from(row))
+        .toList();
+  }
+
+  Future<void> loadProjectChat({
+    String? salesSopIdOverride,
+    String? erpProjectIdOverride,
+  }) async {
     final loadSeq = ++_projectLoadSeq;
     final previousSopId = salesSopId;
     final override = (salesSopIdOverride ?? '').trim();
@@ -492,19 +569,23 @@ class ChatV1Controller extends ChangeNotifier {
     // Entries without a sales_sop id (e.g. the Chat quick action project
     // list) resolve it later; never leave another project's groups tappable
     // meanwhile.
-    final selectedErp =
-        ((await SharedPreferences.getInstance()).getString('project_id') ?? '')
+    final explicitErp = (erpProjectIdOverride ?? '').trim();
+    final selectedErp = explicitErp.isNotEmpty
+        ? explicitErp
+        : ((await SharedPreferences.getInstance()).getString('project_id') ??
+                '')
             .trim();
     if (_listsErpProjectId != null &&
         selectedErp.isNotEmpty &&
         _listsErpProjectId != selectedErp) {
       _clearProjectLists();
     }
-    final hadCache = channels.isNotEmpty ||
+    var hadCache = channels.isNotEmpty ||
         customGroups.isNotEmpty ||
         dms.isNotEmpty ||
         allProjectTasks.isNotEmpty;
     loading = true;
+    showingOfflineCache = false;
     error = null;
     viewerIsClient = await _viewerIsClient();
     final socketSession = _socket.sessionGeneration;
@@ -517,7 +598,10 @@ class ChatV1Controller extends ChangeNotifier {
       // Channel visibility comes from API membership filtering only.
       currentUserId = await _api.getUserId();
       currentUserName = await _api.getUserName();
-      final sopId = await resolveSalesSopId(override: salesSopIdOverride);
+      final sopId = await resolveSalesSopId(
+        override: salesSopIdOverride,
+        erpProjectIdOverride: selectedErp.isEmpty ? null : selectedErp,
+      );
       if (sopId == null || sopId.isEmpty) {
         throw ChatV1ApiException(
           'Select a project first so chat can load sales_sop conversations.',
@@ -527,9 +611,73 @@ class ChatV1Controller extends ChangeNotifier {
         _clearProjectLists();
         notifyListeners();
       }
+
+      hadCache = channels.isNotEmpty ||
+          customGroups.isNotEmpty ||
+          dms.isNotEmpty ||
+          allProjectTasks.isNotEmpty;
+      final uid = (currentUserId ?? '').trim();
+      Map<String, dynamic>? cachedBundle;
+      if (uid.isNotEmpty) {
+        cachedBundle = await OfflineReadCache.instance.getChatProject(uid, sopId);
+        if (!hadCache && cachedBundle != null) {
+          final cachedConvs = _mapListFromBundle(cachedBundle, 'conversations');
+          if (cachedConvs.isNotEmpty) {
+            _applyConversations(cachedConvs);
+            _applySecondaryLists(
+              tasks: _mapListFromBundle(cachedBundle, 'tasks'),
+              workflows: _mapListFromBundle(cachedBundle, 'workflows'),
+              memberRows: _mapListFromBundle(cachedBundle, 'members'),
+              directRows: _mapListFromBundle(cachedBundle, 'dms'),
+            );
+            _listsErpProjectId = selectedErp.isEmpty ? null : selectedErp;
+            _applyLocalFlags();
+            hadCache = channels.isNotEmpty ||
+                customGroups.isNotEmpty ||
+                dms.isNotEmpty ||
+                allProjectTasks.isNotEmpty;
+            if (hadCache) {
+              loading = false;
+              notifyListeners();
+            }
+          }
+        }
+      }
+      if (!hadCache) {
+        final summaryMap = ChatProjectSummaryStore.instance.byKey.value;
+        final summary = summaryMap[sopId] ??
+            (selectedErp.isNotEmpty ? summaryMap[selectedErp] : null);
+        final convId = summary?.conversation['id']?.toString().trim() ?? '';
+        if (summary != null && convId.isNotEmpty) {
+          final rawTitle =
+              summary.conversation['title']?.toString().trim() ?? '';
+          _applyConversations([
+            {
+              'id': convId,
+              'title': rawTitle.isEmpty ? 'General' : rawTitle,
+              'conversation_type': 'channel',
+              'context_type': 'sales_sop',
+              'context_id': sopId,
+              'unread_count': summary.unread,
+              if (summary.lastMessage != null)
+                'last_message': summary.lastMessage,
+              if (summary.lastActivity != null)
+                'last_message_at': summary.lastActivity!.toIso8601String(),
+            },
+          ]);
+          _listsErpProjectId = selectedErp.isEmpty ? null : selectedErp;
+          _applyLocalFlags();
+          hadCache = channels.isNotEmpty;
+          if (hadCache) {
+            loading = false;
+            notifyListeners();
+          }
+        }
+      }
       print('[ChatV1] Loading project chat for sales_sop_id=$sopId');
 
       final softErrors = <String>[];
+      final succeededLabels = <String>{};
 
       Future<List<Map<String, dynamic>>> safeList(
         String label,
@@ -537,7 +685,9 @@ class ChatV1Controller extends ChangeNotifier {
         bool optional = false,
       }) async {
         try {
-          return await run();
+          final result = await run();
+          succeededLabels.add(label);
+          return result;
         } catch (e) {
           final msg = userFacingError(e);
           if (optional) {
@@ -577,11 +727,23 @@ class ChatV1Controller extends ChangeNotifier {
         );
       }
 
+      showingOfflineCache = false;
       _applyConversations(conversations);
       _listsErpProjectId = selectedErp.isEmpty ? null : selectedErp;
       _applyLocalFlags();
       loading = false;
       notifyListeners();
+      if (uid.isNotEmpty) {
+        unawaited(
+          OfflineReadCache.instance.putChatProject(uid, sopId, {
+            'conversations': conversations,
+            'tasks': _mapListFromBundle(cachedBundle, 'tasks'),
+            'workflows': _mapListFromBundle(cachedBundle, 'workflows'),
+            'members': _mapListFromBundle(cachedBundle, 'members'),
+            'dms': _mapListFromBundle(cachedBundle, 'dms'),
+          }),
+        );
+      }
       print(
         '[ChatV1] Phase1 channels=${channels.length} '
         '[${channels.map((c) => c.title).join(', ')}] '
@@ -636,14 +798,41 @@ class ChatV1Controller extends ChangeNotifier {
       }
       if (loadSeq != _projectLoadSeq || salesSopId != sopId) return;
 
+      final nextTasks = succeededLabels.contains('tasks')
+          ? settled[0]
+          : _mapListFromBundle(cachedBundle, 'tasks');
+      final nextWorkflows = succeededLabels.contains('workflows')
+          ? settled[1]
+          : _mapListFromBundle(cachedBundle, 'workflows');
+      final nextMembers = succeededLabels.contains('members')
+          ? settled[2]
+          : _mapListFromBundle(cachedBundle, 'members');
+      final nextDms = succeededLabels.contains('dms')
+          ? settled[3]
+          : _mapListFromBundle(cachedBundle, 'dms');
+
       _applySecondaryLists(
-        tasks: settled[0],
-        workflows: settled[1],
-        memberRows: settled[2],
-        directRows: settled[3],
+        tasks: nextTasks,
+        workflows: nextWorkflows,
+        memberRows: nextMembers,
+        directRows: nextDms,
       );
-      await _applyClientDocTasks(settled[5]);
+      if (succeededLabels.contains('docs')) {
+        await _applyClientDocTasks(settled[5]);
+      }
       _applyLocalFlags();
+
+      if (uid.isNotEmpty) {
+        unawaited(
+          OfflineReadCache.instance.putChatProject(uid, sopId, {
+            'conversations': conversations,
+            'tasks': nextTasks,
+            'workflows': nextWorkflows,
+            'members': nextMembers,
+            'dms': nextDms,
+          }),
+        );
+      }
 
       print(
         '[ChatV1] Phase2 tasks=${taskConversations.length} '
@@ -659,9 +848,13 @@ class ChatV1Controller extends ChangeNotifier {
       // ignore: unawaited_futures
       _socket.connect();
     } catch (e) {
-      error = userFacingError(e);
-      print('[ChatV1] Load failed: $error');
-      if (!hadCache) {
+      print('[ChatV1] Load failed: ${userFacingError(e)}');
+      if (hadCache) {
+        showingOfflineCache = true;
+        error = null;
+      } else {
+        showingOfflineCache = false;
+        error = userFacingError(e);
         channels = [];
         customGroups = [];
         dms = [];

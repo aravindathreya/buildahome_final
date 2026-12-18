@@ -257,9 +257,23 @@ class OfflineUploads extends ChangeNotifier {
     await _syncBackgroundSchedule();
   }
 
+  /// Immediately clears in-memory queue state and stops reconnect timers on logout.
+  void onLoggedOut() {
+    _cancelReconnectTimers();
+    if (_groups.isNotEmpty) {
+      _groups = const [];
+      notifyListeners();
+    }
+  }
+
   Future<void> refresh() async {
     try {
       final creds = await _readCredentials();
+      if (!creds.signedIn) {
+        _groups = const [];
+        notifyListeners();
+        return;
+      }
       final all = await _activeStore.allSteps();
       _groups = groupOfflineSteps(all)
           .where((g) =>
@@ -501,6 +515,23 @@ class OfflineUploads extends ChangeNotifier {
     final groups = groupOfflineSteps(await _activeStore.allSteps());
     for (final g in groups) {
       if (g.status == OfflineStepStatus.uploaded) {
+        await _cleanupGroupFiles(g);
+        await _activeStore.deleteGroup(g.groupId);
+      }
+    }
+    await refresh();
+    await _syncBackgroundSchedule();
+  }
+
+  /// Removes failed groups for the current user and cleans up their saved files.
+  Future<void> clearFailed() async {
+    final creds = await _readCredentials();
+    final groups = groupOfflineSteps(await _activeStore.allSteps());
+    for (final g in groups) {
+      final userMatch = g.userId.isEmpty ||
+          creds.userId.isEmpty ||
+          g.userId == creds.userId;
+      if (userMatch && g.status == OfflineStepStatus.failed) {
         await _cleanupGroupFiles(g);
         await _activeStore.deleteGroup(g.groupId);
       }

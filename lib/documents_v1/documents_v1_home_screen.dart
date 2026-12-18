@@ -681,15 +681,23 @@ class _DocumentsV1CategoryScreenState extends State<DocumentsV1CategoryScreen>
 
   bool get _siteInspectionReport => isSiteDocumentCategory(_category);
 
-  /// Architectural checklist always includes Final Area statement (office
-  /// list of 13). Other categories still strip Area Statement for clients.
-  bool get _hideArchitecturalAreaStatement => false;
+  bool get _isClientViewer =>
+      forMeDocRoleBucket(_viewerRole) == ForMeDocRoleBucket.client ||
+      (widget.clientMode &&
+          forMeDocRoleBucket(_viewerRole) == ForMeDocRoleBucket.other);
+
+  /// Hide Area Statement / Final Area statement for Clients everywhere, while
+  /// keeping the Architectural checklist of 13 for staff.
+  bool get _hideArchitecturalAreaStatement => _isClientViewer;
 
   WorkflowDocumentUpload? _singleOpenableDocument(
     WorkflowDocumentSection section,
   ) {
     final docs = sectionWithMobileVisibleDocuments(section).documents.where((doc) {
-      if (doc.isAreaStatement && !_architecturalGrouped) return false;
+      if (doc.isAreaStatement &&
+          (!_architecturalGrouped || _hideArchitecturalAreaStatement)) {
+        return false;
+      }
       return documentAccessForUpload(
         catalogVisibilityRole(_viewerRole),
         doc,
@@ -907,12 +915,14 @@ class _DocumentsV1ListScreenState extends State<DocumentsV1ListScreen>
     return blob.contains('architectural') || blob.contains('architecture');
   }
 
+  bool get _isClientViewer =>
+      forMeDocRoleBucket(_viewerRole) == ForMeDocRoleBucket.client ||
+      (widget.clientMode &&
+          forMeDocRoleBucket(_viewerRole) == ForMeDocRoleBucket.other);
+
   bool get _hideAreaStatement =>
-      !_isArchitecturalFolder &&
-      (forMeDocRoleBucket(_viewerRole) == ForMeDocRoleBucket.client ||
-          usesClientDocumentCatalog(_viewerRole) ||
-          (widget.clientMode &&
-              forMeDocRoleBucket(_viewerRole) == ForMeDocRoleBucket.other));
+      _isClientViewer ||
+      (!_isArchitecturalFolder && usesClientDocumentCatalog(_viewerRole));
 
   @override
   void initState() {

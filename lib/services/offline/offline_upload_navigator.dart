@@ -65,6 +65,16 @@ class OfflineUploadNavigator {
   static Future<bool> Function(BuildContext context, OfflineGroup group)?
       debugOpenHandler;
 
+  static const Duration _tapDebounce = Duration(milliseconds: 1200);
+  static bool _opening = false;
+  static DateTime? _lastOpenedAt;
+
+  @visibleForTesting
+  static void resetDebounce() {
+    _opening = false;
+    _lastOpenedAt = null;
+  }
+
   static String? _clean(dynamic raw) {
     final s = (raw ?? '').toString().trim();
     if (s.isEmpty || s.toLowerCase() == 'null') return null;
@@ -238,18 +248,27 @@ class OfflineUploadNavigator {
   }
 
   static Future<bool> open(BuildContext context, OfflineGroup group) async {
-    if (debugOpenHandler != null) {
-      return debugOpenHandler!(context, group);
+    final now = DateTime.now();
+    if (_opening ||
+        (_lastOpenedAt != null && now.difference(_lastOpenedAt!) < _tapDebounce)) {
+      return false;
     }
 
-    final target = resolve(group);
-    if (!target.isValid) return false;
+    _opening = true;
+    _lastOpenedAt = now;
+    try {
+      if (debugOpenHandler != null) {
+        return await debugOpenHandler!(context, group);
+      }
 
-    final navContext = globalNavigatorKey.currentContext ?? context;
-    final navigator = Navigator.maybeOf(navContext);
-    if (navigator == null) return false;
+      final target = resolve(group);
+      if (!target.isValid) return false;
 
-    switch (target.kind) {
+      final navContext = globalNavigatorKey.currentContext ?? context;
+      final navigator = Navigator.maybeOf(navContext);
+      if (navigator == null) return false;
+
+      switch (target.kind) {
       case OfflineUploadNavKind.task:
         List<dynamic> tasks;
         try {
@@ -387,6 +406,9 @@ class OfflineUploadNavigator {
 
       case OfflineUploadNavKind.none:
         return false;
+      }
+    } finally {
+      _opening = false;
     }
   }
 }

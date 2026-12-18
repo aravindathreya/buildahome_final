@@ -1290,6 +1290,46 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       }
 
       final provider = DataProvider();
+      if (_tasks.isEmpty) {
+        final hydrated = await provider.hydrateUserTasksFromCache(
+          projectId: projectId,
+          applyProjectId: hasProjectId,
+        );
+        if (hydrated && mounted) {
+          final cachedSop =
+              hasProjectId ? provider.cachedSalesSopId(projectId) : null;
+          final cachedFiltered = (!isClient && hasProjectId)
+              ? filterProjectPendingTasksForViewer(
+                  provider.cachedUserTasks,
+                  userId: userId,
+                  projectId: projectId,
+                  alsoMatchProjectIds: [
+                    if (cachedSop != null && cachedSop.isNotEmpty) cachedSop,
+                  ],
+                  includeCompleted: true,
+                )
+              : (filterTasksForProjectAndAssignee(
+                  provider.cachedUserTasks,
+                  userId: userId,
+                  projectId: projectId,
+                  alsoMatchProjectIds: [
+                    if (cachedSop != null && cachedSop.isNotEmpty) cachedSop,
+                  ],
+                )..sort((a, b) {
+                    if (a is! Map || b is! Map) return 0;
+                    final aDate = (a['created_at'] ?? '').toString();
+                    final bDate = (b['created_at'] ?? '').toString();
+                    return bDate.compareTo(aDate);
+                  }));
+          if (cachedFiltered.isNotEmpty) {
+            setState(() {
+              _tasks = cachedFiltered;
+              _isLoadingTasks = false;
+              _tasksError = null;
+            });
+          }
+        }
+      }
       List<dynamic> allTasks = await provider.loadUserTasks(
         projectId: projectId,
         applyProjectId: hasProjectId,
@@ -1359,7 +1399,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
       if (e is SessionInvalidatedException) return;
       if (!mounted) return;
       print('[UserDashboard] Error loading tasks: $e');
-      if (silent && _tasks.isNotEmpty) {
+      if (_tasks.isNotEmpty) {
         _isLoadingTasks = false;
         return;
       }
@@ -4015,7 +4055,7 @@ class UserDashboardScreenState extends State<UserDashboardScreen> {
         : null;
     final mapAction = _buildMapAction();
 
-    if (remaining != null) {
+    if (remaining != null && projectConstructionHasStarted(completed)) {
       return TentativeHandoverCard(
         remainingDays: remaining,
         progress: progress,

@@ -8,6 +8,10 @@ import 'package:http/http.dart' as http;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:buildAhome/app_navigator.dart';
+import 'package:buildAhome/models/approved_po.dart';
+import 'package:buildAhome/models/multi_material_site_proof.dart';
+import 'package:buildAhome/services/multi_material_site_proof_service.dart';
+import 'package:buildAhome/services/offline/offline_chat_steps.dart';
 import 'package:buildAhome/services/offline/offline_upload_background.dart';
 import 'package:buildAhome/services/offline/offline_upload_navigator.dart';
 import 'package:buildAhome/services/offline/offline_upload_queue.dart';
@@ -295,6 +299,8 @@ void main() {
       OfflineBackgroundScheduler.debugCancel = null;
       OfflineBackgroundScheduler.debugIsBackgroundRunning = null;
       OfflineUploadNavigator.debugOpenHandler = null;
+      OfflineUploadNavigator.resetDebounce();
+      OfflineUploadBannerHost.debugResetAuthSuppression();
       OfflineUploads.instance.debugStore = null;
       OfflineUploads.instance.debugCredentials = null;
       OfflineUploads.instance.debugStorageDir = null;
@@ -461,8 +467,10 @@ void main() {
     });
 
     testWidgets(
-        'banner pill inside MaterialApp.builder opens bottom sheet and dismisses uploaded pill',
+        'banner pill inside MaterialApp.builder never shows lower popup and dismisses uploaded pill',
         (tester) async {
+      fakeOffline = true;
+      await OfflineUploads.instance.isOnline();
       await memStore.insertSteps([
         rec('w1', 0, user: 'u42')..status = OfflineStepStatus.waiting,
       ]);
@@ -479,13 +487,10 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('1 waiting to upload'), findsOneWidget);
-      await tester.tap(find.text('1 waiting to upload'));
+      expect(find.text('1 waiting for network'), findsOneWidget);
+      await tester.tap(find.text('1 waiting for network'));
       await tester.pumpAndSettle();
-
-      expect(find.text('Uploads saved on this phone'), findsOneWidget);
-      await tester.tap(find.text('Close'));
-      await tester.pumpAndSettle();
+      expect(find.text('Uploads saved on this phone'), findsNothing);
 
       // Switch to uploaded-only and verify close icon dismisses the pill.
       await memStore.deleteGroup('w1');
@@ -522,7 +527,7 @@ void main() {
     });
 
     testWidgets(
-        'pausedForLogin shows Sign in pill and Upload now forces waiting group even during backoff',
+        'pausedForLogin shows Sign in pill, hides when logged out, and tapping waiting chip forces upload without lower popup',
         (tester) async {
       await memStore.insertSteps([
         rec('auth1', 0, user: 'u42')
@@ -543,7 +548,16 @@ void main() {
       await tester.pump();
       expect(find.text('Sign in to resume uploads'), findsOneWidget);
 
-      // Replace with a normal waiting step that has a future backoff timestamp.
+      // Logged out (Login screen) hides banner completely so nothing overlaps Login.
+      OfflineUploads.instance.debugCredentials = () async =>
+          const OfflineCredentials();
+      await OfflineUploads.instance.refresh();
+      await tester.pump();
+      expect(find.text('Sign in to resume uploads'), findsNothing);
+
+      // Restore signed-in user and replace with a waiting step in backoff.
+      OfflineUploads.instance.debugCredentials = () async =>
+          const OfflineCredentials(userId: 'u42', apiToken: 'tok42');
       await memStore.deleteGroup('auth1');
       await memStore.insertSteps([
         rec('w_backoff', 0, user: 'u42')
@@ -556,18 +570,14 @@ void main() {
 
       expect(find.text('1 waiting to upload'), findsOneWidget);
       await tester.tap(find.text('1 waiting to upload'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Upload now'), findsOneWidget);
-      await tester.tap(find.text('Upload now'));
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pumpAndSettle();
 
+      expect(find.text('Uploads saved on this phone'), findsNothing);
       final rows = await memStore.allSteps();
       expect(rows.single.status, OfflineStepStatus.uploaded);
-      expect(find.text('Upload now'), findsNothing);
     });
 
     test('enqueue offline schedules background drain and completion cancels it',
@@ -800,13 +810,17 @@ void main() {
       expect(opened.map((g) => g.groupId).toList(), ['g_wait']);
 
       // 2. Single green completed item -> direct tap ALSO navigates to that task,
+      // and rapid repeat taps are debounced to a single navigation,
       // while the X icon still clears completed.
+      OfflineUploadNavigator.resetDebounce();
       opened.clear();
       await memStore.deleteGroup('g_wait');
       await memStore.insertSteps([wfRec('g_done', OfflineStepStatus.uploaded)]);
       await OfflineUploads.instance.refresh();
       await tester.pump();
 
+      await tester.tap(find.text('1 uploaded'));
+      await tester.tap(find.text('1 uploaded'));
       await tester.tap(find.text('1 uploaded'));
       await tester.pump();
       expect(opened.map((g) => g.groupId).toList(), ['g_done']);
@@ -819,6 +833,7 @@ void main() {
       expect(find.text('1 uploaded'), findsNothing);
 
       // 3. Single red failed item -> direct tap navigates to that task.
+      OfflineUploadNavigator.resetDebounce();
       opened.clear();
       await memStore.insertSteps([wfRec('g_fail', OfflineStepStatus.failed)]);
       await OfflineUploads.instance.refresh();
@@ -828,8 +843,9 @@ void main() {
       await tester.pump();
       expect(opened.map((g) => g.groupId).toList(), ['g_fail']);
 
-      // 4. Multiple items (pending + completed) -> tapping chip opens sheet,
-      // tapping either row closes sheet and opens that exact item.
+      // 4. Multiple items (pending + completed) -> tapping chip goes directly
+      // to highest-priority navigable item with NO lower popup.
+      OfflineUploadNavigator.resetDebounce();
       opened.clear();
       await memStore.deleteGroup('g_fail');
       await memStore.insertSteps([
@@ -841,12 +857,318 @@ void main() {
 
       await tester.tap(find.text('1 waiting to upload'));
       await tester.pumpAndSettle();
-      expect(find.text('Uploads saved on this phone'), findsOneWidget);
-
-      await tester.tap(find.text('Completed task'));
-      await tester.pumpAndSettle();
-      expect(opened.map((g) => g.groupId).toList(), ['g_multi_done']);
       expect(find.text('Uploads saved on this phone'), findsNothing);
+      expect(opened.map((g) => g.groupId).toList(), ['g_multi_wait']);
+    });
+
+    test('MultiMaterialSiteProofService builds offline fallback and queues full 5-step submit',
+        () async {
+      const po = ApprovedPo(
+        indentId: 101,
+        projectId: 10,
+        projectName: 'Oakwood',
+        projectNumber: 'PRJ-10',
+        poNumber: 'PO-101',
+        material: 'Cement',
+        quantity: '50',
+        unit: 'Bags',
+        purpose: 'Slab',
+        createdByName: 'Buyer',
+        createdAt: '2026-12-15',
+        billed: 0,
+        status: 'approved_by_ph',
+        statusLabel: 'Approved',
+        vendorName: 'Vendor',
+        hasPoDocument: false,
+      );
+      final fromPo = MultiMaterialSiteProofService.buildOfflineFallbackSession(
+        indentId: '101',
+        itemRunId: '555',
+        task: const {'id': '900'},
+        approvedPo: po,
+      );
+      expect(fromPo, isNotNull);
+      expect(fromPo!.itemRunId, 555);
+      expect(fromPo.materials.single.materialKey, '0|cement|bags');
+
+      final fromTask = MultiMaterialSiteProofService.buildOfflineFallbackSession(
+        indentId: '102',
+        itemRunId: '',
+        task: const {
+          'id': '901',
+          'workflow_item_run_id': '556',
+          'spawn_meta': {'material': 'Steel', 'quantity': '2', 'unit': 'MT'},
+        },
+      );
+      expect(fromTask, isNotNull);
+      expect(fromTask!.itemRunId, 556);
+      expect(fromTask.materials.single.materialKey, '0|steel|mt');
+
+      final srcDir = await Directory.systemTemp.createTemp('bil77_mm_full');
+      try {
+        final deliv = File('${srcDir.path}${Platform.pathSeparator}deliv.jpg')
+          ..writeAsStringSync('d');
+        final veh = File('${srcDir.path}${Platform.pathSeparator}veh.jpg')
+          ..writeAsStringSync('v');
+
+        fakeOffline = true;
+        final gid = await MultiMaterialSiteProofService.instance
+            .enqueueFullOfflineSubmit(
+          itemRunId: '555',
+          title: 'Site proof · PO-101',
+          materials: const [
+            OfflineMaterialEntry(
+              materialKey: '0|cement|bags',
+              quantityReceivedToday: '25',
+            ),
+          ],
+          commonFields: MultiMaterialCommonFields.fromJson(const {
+            'measurement': '100',
+            'measurement_unit': '100 SFT',
+            'vehicle_number': 'KA01AB1234',
+            'vehicle_type': 'Truck',
+          }),
+          deliveryFiles: [deliv],
+          vehicleFiles: [veh],
+          nav: const {'task_id': '900', 'item_run_id': '555', 'project_id': '10'},
+        );
+        final queued = (await memStore.allSteps())
+            .where((r) => r.groupId == gid)
+            .toList()
+          ..sort((a, b) => a.stepIndex.compareTo(b.stepIndex));
+        expect(queued.length, 5);
+        expect(queued.map((r) => r.step.url).toList(), [
+          endsWith('/site_proof/multi_material/555/material'),
+          endsWith('/site_proof/multi_material/555/common'),
+          endsWith('/site_proof/multi_material/555/common/upload'),
+          endsWith('/site_proof/multi_material/555/vehicle/upload'),
+          endsWith('/site_proof/multi_material/555/submit'),
+        ]);
+
+        fakeOffline = false;
+        await OfflineUploads.instance.kick(force: true);
+        final after = await memStore.allSteps();
+        expect(after.every((r) => r.status == OfflineStepStatus.uploaded), isTrue);
+      } finally {
+        await srcDir.delete(recursive: true);
+      }
+    });
+
+    testWidgets(
+        'text-only chat message, chat edit, and task upload combine into 2 and 3 waiting for network',
+        (tester) async {
+      OfflineBackgroundScheduler.debugSchedule = () async {};
+      OfflineBackgroundScheduler.debugCancel = () async {};
+      OfflineBackgroundScheduler.debugIsBackgroundRunning = () async => false;
+      fakeOffline = true;
+
+      final textSteps = await buildChatMessageSteps(
+        conversationId: 'c_42',
+        body: 'Hello site team',
+        files: const [],
+      );
+      expect(textSteps.length, 1);
+      expect(textSteps.single.method, 'POST');
+      expect(
+        textSteps.single.url,
+        contains('/api/v1/chat/conversations/c_42/messages'),
+      );
+      expect(textSteps.single.clientIdField, 'client_message_id');
+
+      final editStep = buildChatEditMessageStep(
+        messageId: 'm9',
+        body: 'updated',
+      );
+      expect(editStep.method, 'PATCH');
+      expect(editStep.url, contains('/api/v1/chat/messages/m9'));
+      expect(editStep.jsonBody, {'body': 'updated'});
+
+      await tester.runAsync(() async {
+        await OfflineUploads.instance.isOnline();
+        await OfflineUploads.instance.enqueue(
+          kind: 'create_task',
+          title: 'Create task: Check curing',
+          steps: [
+            OfflineStep(
+              encoding: 'form',
+              url: 'https://office.buildahome.in/API/create_task',
+              fields: {'note': 'Check curing'},
+            ),
+          ],
+          nav: const {'kind': 'my_tasks'},
+        );
+        await OfflineUploads.instance.enqueue(
+          kind: 'chat_message',
+          title: 'Chat message: Hello site team',
+          steps: textSteps,
+          nav: const {'kind': 'chat', 'conversation_id': 'c_42'},
+        );
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: globalNavigatorKey,
+          builder: (_, child) => OfflineUploadBannerHost(child: child!),
+          home: const Scaffold(body: SizedBox.shrink()),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('2 waiting for network'), findsOneWidget);
+
+      await tester.runAsync(() async {
+        await OfflineUploads.instance.enqueue(
+          kind: 'chat_edit',
+          title: 'Edit message',
+          steps: [editStep],
+          nav: const {'kind': 'chat', 'conversation_id': 'c_42'},
+        );
+      });
+      await tester.pump();
+      expect(find.text('3 waiting for network'), findsOneWidget);
+    });
+
+    testWidgets(
+        'failed pill shows close button that dismisses failed uploads and leaves waiting uploads intact',
+        (tester) async {
+      OfflineBackgroundScheduler.debugSchedule = () async {};
+      OfflineBackgroundScheduler.debugCancel = () async {};
+      OfflineBackgroundScheduler.debugIsBackgroundRunning = () async => false;
+
+      final srcDir = Directory.systemTemp.createTempSync('bil77_clear_fail');
+      addTearDown(() {
+        if (srcDir.existsSync()) {
+          srcDir.deleteSync(recursive: true);
+        }
+      });
+      final failSrc = File('${srcDir.path}${Platform.pathSeparator}fail.jpg')
+        ..writeAsStringSync('failed-bytes');
+
+      late String failGroupId;
+      late String copiedPath;
+      await tester.runAsync(() async {
+        fakeOffline = true;
+        await OfflineUploads.instance.isOnline();
+        failGroupId = await OfflineUploads.instance.enqueue(
+          kind: 'workflow_upload',
+          title: 'Failed photo',
+          steps: [
+            OfflineStep(
+              encoding: 'multipart',
+              url: 'https://example.test/fail',
+              files: [OfflineFilePart(field: 'file', path: failSrc.path)],
+            ),
+          ],
+        );
+        final rows = await memStore.allSteps();
+        final row = rows.single;
+        copiedPath = row.step.files.single.path;
+        row.status = OfflineStepStatus.failed;
+        row.lastError = 'Server error 500';
+        await memStore.updateStep(row);
+
+        await OfflineUploads.instance.enqueue(
+          kind: 'dpr',
+          title: 'Waiting photo',
+          steps: [
+            OfflineStep(encoding: 'form', url: 'https://example.test/wait'),
+          ],
+        );
+        await OfflineUploads.instance.refresh();
+      });
+
+      expect(File(copiedPath).existsSync(), isTrue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: globalNavigatorKey,
+          builder: (_, child) => OfflineUploadBannerHost(child: child!),
+          home: const Scaffold(body: SizedBox.shrink()),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('1 upload failed – tap to retry'), findsOneWidget);
+      expect(find.byIcon(Icons.close), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.close));
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (OfflineUploads.instance.failedCount == 0 &&
+            !File(copiedPath).existsSync()) {
+          break;
+        }
+      }
+      await tester.pumpAndSettle();
+
+      expect(
+        OfflineUploads.instance.failedCount,
+        0,
+        reason: 'groups after close tap: '
+            '${OfflineUploads.instance.groups.map((g) => '${g.groupId}:${g.status}').toList()}',
+      );
+      expect(find.text('1 upload failed – tap to retry'), findsNothing);
+      expect(find.text('1 waiting for network'), findsOneWidget);
+      expect(File(copiedPath).existsSync(), isFalse);
+      expect(
+        Directory('${tempRoot.path}${Platform.pathSeparator}$failGroupId')
+            .existsSync(),
+        isFalse,
+      );
+      expect(
+        OfflineUploads.instance.groups.map((g) => g.groupId).toList(),
+        hasLength(1),
+      );
+    });
+
+    testWidgets(
+        'auth screen suppression and onLoggedOut hide the offline banner pill',
+        (tester) async {
+      await memStore.insertSteps([
+        OfflineStepRecord(
+          id: 'paused_0',
+          groupId: 'paused_login',
+          stepIndex: 0,
+          userId: 'u42',
+          kind: 'workflow_upload',
+          title: 'Task progress upload',
+          step: OfflineStep(
+            encoding: 'multipart',
+            url: 'https://office.buildahome.in/API/workflow/item-runs/77/upload',
+          ),
+          status: OfflineStepStatus.waiting,
+          attempts: 1,
+          lastError: kOfflinePausedLogin,
+          createdAt: 1000,
+          updatedAt: 1000,
+        ),
+      ]);
+      await OfflineUploads.instance.refresh();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: globalNavigatorKey,
+          builder: (_, child) => OfflineUploadBannerHost(child: child!),
+          home: const Scaffold(body: SizedBox.shrink()),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Sign in to resume uploads'), findsOneWidget);
+
+      OfflineUploadBannerHost.enterAuthScreen();
+      await tester.pump();
+      expect(find.text('Sign in to resume uploads'), findsNothing);
+
+      OfflineUploadBannerHost.leaveAuthScreen();
+      await tester.pump();
+      expect(find.text('Sign in to resume uploads'), findsOneWidget);
+
+      OfflineUploads.instance.onLoggedOut();
+      await tester.pump();
+      expect(OfflineUploads.instance.groups, isEmpty);
+      expect(find.text('Sign in to resume uploads'), findsNothing);
     });
   });
 }

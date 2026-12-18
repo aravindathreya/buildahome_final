@@ -548,12 +548,34 @@ class AdminHomeState extends State<AdminHome> with WidgetsBindingObserver {
     }
 
     try {
+      final provider = DataProvider();
+      if (projects.isEmpty) {
+        final hydrated = await provider.hydrateProjectsFromCache();
+        if (hydrated && mounted) {
+          setState(() {
+            projects = provider.projects;
+            projectsToShow = projects;
+            if (_cachedFilterQuery.isNotEmpty) {
+              final query = _cachedFilterQuery.toLowerCase();
+              projectsToShow = projects.where((project) {
+                final name = project['name']?.toString().toLowerCase() ?? '';
+                final id = project['id']?.toString().toLowerCase() ?? '';
+                final clientName =
+                    project['client_name']?.toString().toLowerCase() ?? '';
+                return name.contains(query) ||
+                    id.contains(query) ||
+                    clientName.contains(query);
+              }).toList();
+            }
+            _isLoadingProjects = false;
+          });
+        }
+      }
       // Directly call loadProjects() instead of reloadData() to ensure projects are actually loaded
       // reloadData() doesn't call loadProjects() anymore (removed to prevent loading in UserDashboard)
       print('[AdminDashboard] Loading projects with force=$force');
-      await DataProvider().loadProjects(force: force);
+      await provider.loadProjects(force: force);
       if (!mounted) return;
-      final provider = DataProvider();
       final newProjects = provider.projects;
 
       print('[AdminDashboard] Loaded ${newProjects.length} projects');
@@ -852,6 +874,28 @@ class AdminHomeState extends State<AdminHome> with WidgetsBindingObserver {
       }
 
       final provider = DataProvider();
+      if (_tasks.isEmpty) {
+        final hydrated = await provider.hydrateUserTasksFromCache();
+        if (hydrated && mounted) {
+          final cachedFiltered = filterTasksForProjectAndAssignee(
+            provider.cachedUserTasks,
+            userId: userId,
+          )..sort((a, b) {
+              if (a is! Map || b is! Map) return 0;
+              final aDate = (a['created_at'] ?? '').toString();
+              final bDate = (b['created_at'] ?? '').toString();
+              return bDate.compareTo(aDate);
+            });
+          if (cachedFiltered.isNotEmpty) {
+            setState(() {
+              _tasks = cachedFiltered;
+              _isLoadingTasks = false;
+              _hasLoadedTasksOnce = true;
+              _tasksError = null;
+            });
+          }
+        }
+      }
       List<dynamic> allTasks = await provider.loadUserTasks(force: !silent);
 
       // API uses OR logic across filters, so keep only tasks assigned to user.
@@ -916,7 +960,7 @@ class AdminHomeState extends State<AdminHome> with WidgetsBindingObserver {
       if (!mounted) return;
       print('[AdminDashboard] Error loading tasks: $e');
       // Keep existing tasks on background refresh errors to avoid wipe/flicker.
-      if (silent && _hasLoadedTasksOnce) {
+      if ((silent && _hasLoadedTasksOnce) || _tasks.isNotEmpty) {
         _isLoadingTasks = false;
         return;
       }

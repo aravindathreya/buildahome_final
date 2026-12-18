@@ -17,16 +17,23 @@ class PlainTextLink {
   final bool isLink;
 }
 
-/// Splits [text] into plain runs and `http(s)` links.
+/// Splits [text] into plain runs and `http(s)` / `www.` / `meet.google.com/` links.
 /// Trailing punctuation stays outside the link.
 List<PlainTextLink> splitPlainTextLinks(String text) {
-  final matches = RegExp(r'https?:\/\/\S+', caseSensitive: false).allMatches(text);
+  final matches = RegExp(
+    r'(?:https?:\/\/|www\.|meet\.google\.com\/)\S+',
+    caseSensitive: false,
+  ).allMatches(text);
   if (matches.isEmpty) return [PlainTextLink(text)];
 
   final out = <PlainTextLink>[];
   var start = 0;
   for (final match in matches) {
     if (match.start > start) {
+      final prev = text[match.start - 1];
+      if (RegExp(r'[\w@./]').hasMatch(prev)) {
+        continue;
+      }
       out.add(PlainTextLink(text.substring(start, match.start)));
     }
     var raw = match.group(0) ?? '';
@@ -67,7 +74,8 @@ SharedDocumentOpenPlan planSharedDocumentOpen({
 }) {
   final resolved = ChatV1Utils.resolveMediaUrl(url.trim());
   final name = fileName.trim().isEmpty ? _nameFromUrl(resolved) : fileName.trim();
-  final http = resolved.startsWith('http://') || resolved.startsWith('https://');
+  final resolvedLower = resolved.toLowerCase();
+  final http = resolvedLower.startsWith('http://') || resolvedLower.startsWith('https://');
   if (!http) {
     return SharedDocumentOpenPlan(
       url: '',
@@ -184,11 +192,18 @@ Future<void> openSharedDocument(
     return;
   }
   try {
-    final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    var opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!opened) {
+      opened = await launchUrl(uri, mode: LaunchMode.platformDefault);
+    }
     if (!opened && context.mounted) {
       _toast(context, 'Could not open this link');
     }
   } catch (_) {
+    try {
+      final fallbackOpened = await launchUrl(uri, mode: LaunchMode.platformDefault);
+      if (fallbackOpened) return;
+    } catch (_) {}
     if (context.mounted) _toast(context, 'Could not open this link');
   }
 }

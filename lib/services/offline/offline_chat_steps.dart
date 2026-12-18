@@ -1,4 +1,4 @@
-import 'offline_upload_models.dart';
+import '../../user_facing_error.dart';
 import 'offline_upload_queue.dart';
 
 /// Helpers that put chat / Difference of Cost file sends into the offline queue.
@@ -51,7 +51,9 @@ class OfflineChatFile {
 
 /// True when [e] is a network failure worth queueing.
 bool offlineIsNetworkFailure(Object e) {
+  if (isConnectionError(e)) return true;
   final s = e.toString();
+  if (isOfflineUserMessage(s)) return true;
   if (s.contains('SocketException') ||
       s.contains('NetworkUnavailableException') ||
       s.contains('ClientException') ||
@@ -182,6 +184,19 @@ Future<List<OfflineStep>> buildChatMessageSteps({
     ));
   }
   return steps;
+}
+
+/// Builds a step to edit an existing chat message's text body.
+OfflineStep buildChatEditMessageStep({
+  required String messageId,
+  required String body,
+}) {
+  return _jsonStep(
+    'PATCH',
+    '/api/v1/chat/messages/' + messageId,
+    {'body': body},
+    label: 'Edit message',
+  );
 }
 
 /// Builds the steps for a Difference of Cost thread message with a file.

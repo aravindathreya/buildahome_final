@@ -15,6 +15,7 @@ class ChatV1HomeScreen extends StatefulWidget {
   final VoidCallback onOpenSearch;
   final VoidCallback? onBack;
   final String? salesSopId;
+  final String? erpProjectId;
 
   /// Conversation row to open once this project's chat list has loaded.
   final Map<String, dynamic>? openConversation;
@@ -28,6 +29,7 @@ class ChatV1HomeScreen extends StatefulWidget {
     required this.onOpenSearch,
     this.onBack,
     this.salesSopId,
+    this.erpProjectId,
     this.openConversation,
     this.title,
   });
@@ -81,8 +83,10 @@ class _ChatV1HomeScreenState extends State<ChatV1HomeScreen> {
     });
   }
 
-  Future<void> _reload() =>
-      _ctrl.loadProjectChat(salesSopIdOverride: widget.salesSopId);
+  Future<void> _reload() => _ctrl.loadProjectChat(
+        salesSopIdOverride: widget.salesSopId,
+        erpProjectIdOverride: widget.erpProjectId,
+      );
 
   List<ChatV1ChatItem> _apply(List<ChatV1ChatItem> source) {
     return source.where((c) {
@@ -163,6 +167,33 @@ class _ChatV1HomeScreenState extends State<ChatV1HomeScreen> {
                 hideTasks: !_ctrl.showProjectTasksHub,
                 onChanged: (f) => setState(() => _filter = f),
               ),
+              if (_ctrl.showingOfflineCache)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.fromLTRB(14, 6, 14, 2),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: ChatV1Theme.card(context),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.cloud_off_rounded,
+                        size: 14,
+                        color: ChatV1Theme.textMuted(context),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Offline · showing saved chats',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: ChatV1Theme.textSecondary(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               const SizedBox(height: 4),
               Expanded(
                 child: RefreshIndicator(
@@ -179,7 +210,10 @@ class _ChatV1HomeScreenState extends State<ChatV1HomeScreen> {
                             Center(child: CircularProgressIndicator()),
                           ],
                         )
-                      : _ctrl.error != null && _ctrl.channels.isEmpty
+                      : _ctrl.error != null &&
+                              _ctrl.channels.isEmpty &&
+                              _ctrl.customGroups.isEmpty &&
+                              _ctrl.dms.isEmpty
                           ? ListView(
                               physics: const AlwaysScrollableScrollPhysics(),
                               padding: const EdgeInsets.all(24),

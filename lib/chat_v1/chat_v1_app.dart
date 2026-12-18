@@ -19,6 +19,7 @@ import 'widgets/chat_v1_opening_splash.dart';
 /// ChatV1 entry — wired to `/api/v1/chat` + Socket.IO.
 class ChatV1App extends StatefulWidget {
   final String? salesSopId;
+  final String? erpProjectId;
 
   /// When set, the project chat list opens this conversation immediately.
   final Map<String, dynamic>? openConversation;
@@ -29,6 +30,7 @@ class ChatV1App extends StatefulWidget {
   const ChatV1App({
     super.key,
     this.salesSopId,
+    this.erpProjectId,
     this.openConversation,
     this.title,
   });
@@ -73,6 +75,7 @@ class ChatV1App extends StatefulWidget {
         }
         break;
       }
+      sopId ??= dp.cachedSalesSopId(erpProjectId);
     }
 
     // Last chat session's project only when no project was given; otherwise
@@ -97,6 +100,7 @@ class ChatV1App extends StatefulWidget {
     print('[ChatV1App] openQuick sales_sop_id=$sopId (sync, no await)');
     final app = ChatV1App(
       salesSopId: sopId,
+      erpProjectId: erpProjectId,
       openConversation: openConversation,
       title: title,
     );
@@ -196,6 +200,7 @@ class _ChatV1AppState extends State<ChatV1App> {
       child: Builder(
         builder: (context) => ChatV1HomeScreen(
           salesSopId: widget.salesSopId,
+          erpProjectId: widget.erpProjectId,
           openConversation: widget.openConversation,
           title: widget.title,
           onOpenChat: (item) => _openChat(context, item),

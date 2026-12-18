@@ -96,6 +96,22 @@ class ProjectPickerScreen {
       void Function(void Function())? sheetSetState;
       final refreshFuture = () async {
         try {
+          if (projects.isEmpty) {
+            await provider.hydrateProjectsFromCache();
+            final hydrated = withUpcoming();
+            if (hydrated.isNotEmpty && !isClosing) {
+              final apply = sheetSetState;
+              if (apply == null) {
+                projects = hydrated;
+                loading = false;
+              } else {
+                apply(() {
+                  projects = hydrated;
+                  loading = false;
+                });
+              }
+            }
+          }
           await provider.loadProjects(
             force: forChat ||
                 projects.isEmpty ||

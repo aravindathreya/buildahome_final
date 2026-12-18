@@ -55,6 +55,7 @@ import 'Payments.dart';
 import 'SlotsScreen.dart';
 import 'UploadPaymentProofScreen.dart';
 import 'user_facing_error.dart';
+import 'services/offline/offline_read_cache.dart';
 import 'services/offline/offline_upload_queue.dart';
 import 'services/offline/offline_upload_steps.dart';
 import 'services/offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
@@ -82,8 +83,8 @@ String normalizeTaskStatusValue(Map task) {
   // Delayed tasks must never surface as ready/open for UI or filters.
   if (isWorkflowDelayGated(task)) return 'pending';
 
-  final isWorkflow = task['is_workflow_task'] == true ||
-      task['workflow_item_run_id'] != null;
+  final isWorkflow =
+      task['is_workflow_task'] == true || task['workflow_item_run_id'] != null;
   if (isWorkflow) {
     final workflowStatus =
         task['workflow_status']?.toString().trim().toLowerCase();
@@ -143,8 +144,10 @@ String workflowStatusDisplayLabel(Map task) {
 }
 
 bool isWorkflowReviewerTask(Map task) {
-  return task['can_approve_workflow_task'] == true ||
-      task['is_workflow_approval_task'] == true;
+  return _truthyValue(task['can_approve_workflow_task']) ||
+      _truthyValue(task['workflow_can_approve']) ||
+      _truthyValue(task['is_workflow_approval_task']) ||
+      _truthyValue(task['workflow_is_approval_task']);
 }
 
 /// Client payment-stage task: category `client_upload_stage_payment_proof`.
@@ -311,8 +314,8 @@ String formatErpCreatedAtIst(String raw) {
   } catch (_) {
     return text;
   }
-  final hasZone = text.endsWith('Z') ||
-      RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(text);
+  final hasZone =
+      text.endsWith('Z') || RegExp(r'[+-]\d{2}:?\d{2}$').hasMatch(text);
   final utc = hasZone
       ? parsed.toUtc()
       : DateTime.utc(
@@ -329,9 +332,9 @@ String formatErpCreatedAtIst(String raw) {
 }
 
 bool shouldShowWorkflowApprovalButtons(Map task) {
-  if (task['can_approve_workflow_task'] != true) return false;
+  if (!isWorkflowReviewerTask(task)) return false;
   final status = normalizeTaskStatusValue(task);
-  return task['pending_manager_approval'] == true ||
+  return _truthyValue(task['pending_manager_approval']) ||
       status == 'waiting_approval';
 }
 
@@ -450,7 +453,11 @@ bool _taskHasStrongIndentProofReviewSignal(Map task) {
       task['indent_proof_review']?.toString().toLowerCase() == 'true') {
     return true;
   }
-  for (final raw in [task['config'], task['workflow_config'], task['node_config']]) {
+  for (final raw in [
+    task['config'],
+    task['workflow_config'],
+    task['node_config']
+  ]) {
     if (raw is Map &&
         (raw['indent_proof_review'] == true ||
             raw['indent_proof_review']?.toString() == '1' ||
@@ -471,14 +478,14 @@ bool _taskHasStrongIndentProofReviewSignal(Map task) {
     if (nested is Map &&
         (nested['indent_proof_review'] == true ||
             nested['indent_proof_review']?.toString() == '1' ||
-            nested['indent_proof_review']?.toString().toLowerCase() == 'true')) {
+            nested['indent_proof_review']?.toString().toLowerCase() ==
+                'true')) {
       return true;
     }
   }
   final nodeKey = _indentPoSiteProofNodeKey(task);
   return nodeKey == 'indent_po_site_proof_review';
 }
-
 
 String _indentPoSiteProofNodeKey(Map task) {
   for (final key in const [
@@ -490,7 +497,11 @@ String _indentPoSiteProofNodeKey(Map task) {
     final v = task[key]?.toString().trim() ?? '';
     if (v.isNotEmpty) return v;
   }
-  for (final raw in [task['config'], task['workflow_config'], task['node_config']]) {
+  for (final raw in [
+    task['config'],
+    task['workflow_config'],
+    task['node_config']
+  ]) {
     if (raw is Map) {
       final v = (raw['node_key'] ?? raw['key'] ?? '').toString().trim();
       if (v.isNotEmpty) return v;
@@ -501,7 +512,9 @@ String _indentPoSiteProofNodeKey(Map task) {
 
 bool _taskHasApprovedPoSiteProofFlag(Map task) {
   bool truthy(dynamic v) =>
-      v == true || v?.toString() == '1' || v?.toString().toLowerCase() == 'true';
+      v == true ||
+      v?.toString() == '1' ||
+      v?.toString().toLowerCase() == 'true';
 
   if (truthy(task['indent_approved_po_site_proof'])) return true;
   for (final raw in [task['context'], task['context_json']]) {
@@ -581,6 +594,77 @@ bool isIndentPoSiteProofTask(Map task) {
   return false;
 }
 
+bool _isProjectCoordinationRole(String? role) {
+  final normalized = (role ?? '').toLowerCase().replaceAll(
+        RegExp(r'[^a-z0-9]'),
+        '',
+      );
+  return const {
+    'pc',
+    'projectcoordinator',
+    'apc',
+    'apcc',
+    'assistantprojectcoordinator',
+    'pm',
+    'projectmanager',
+  }.contains(normalized);
+}
+
+bool _supportsTaskTypeTabs(String? role) {
+  final normalized = (role ?? '').toLowerCase().replaceAll(
+        RegExp(r'[^a-z0-9]'),
+        '',
+      );
+  return const {
+    'pc',
+    'projectcoordinator',
+    'siteengineer',
+    'se',
+    'pm',
+    'projectmanager',
+    'apc',
+    'apcc',
+    'assistantprojectcoordinator',
+  }.contains(normalized);
+}
+
+bool _isPurchaseOrderTask(Map task) {
+  return isIndentPoSiteProofTask(task) || isIndentProofReviewTask(task);
+}
+
+bool _isPaymentProofTask(Map task) {
+  if (isClearOutstandingPaymentTask(task) ||
+      isClientUploadStagePaymentProofTask(task)) {
+    return true;
+  }
+
+  for (final key in const [
+    'task_category',
+    'category',
+    'erp_category',
+    'source_erp_category',
+  ]) {
+    final category = task[key]?.toString().trim().toLowerCase() ?? '';
+    if (category.contains('payment_proof') ||
+        category.contains('paymentproof')) {
+      return true;
+    }
+  }
+
+  final title = [
+    task['title'],
+    task['task_name'],
+    task['name'],
+    task['label'],
+    task['note_line2'],
+  ]
+      .whereType<Object>()
+      .map((value) => value.toString().toLowerCase())
+      .join(' ');
+  return title.contains('upload payment proof') ||
+      title.contains('review payment proof');
+}
+
 bool isIndentProofReviewTask(Map task) {
   if (_taskHasStrongIndentProofReviewSignal(task)) return true;
   // Upload site-proof must win over bare indent_proof deeplink flags.
@@ -593,8 +677,7 @@ List<Map<String, dynamic>> indentProofReviewActions(
 ) {
   return actions
       .where(
-        (action) =>
-            _indentPoReviewActionIds.contains(action['id']?.toString()),
+        (action) => _indentPoReviewActionIds.contains(action['id']?.toString()),
       )
       .toList();
 }
@@ -637,7 +720,6 @@ bool indentPoTextAllowsMedia(Map<String, dynamic> action) {
   return formats is List && formats.isNotEmpty;
 }
 
-
 Map<String, dynamic>? findDelayTimerAction(List<Map<String, dynamic>> actions) {
   for (final action in actions) {
     if (action['type']?.toString() == 'delay_timer') {
@@ -669,7 +751,8 @@ bool isWorkflowDelayGated(Map task) {
   final remaining = workflowDelayRemainingSeconds(
     gateData.isNotEmpty ? gateData : gate,
   );
-  final hasUnlockTime = _gateHasUnlockTime(gate) || _gateHasUnlockTime(gateData) ||
+  final hasUnlockTime = _gateHasUnlockTime(gate) ||
+      _gateHasUnlockTime(gateData) ||
       (delayTimer != null &&
           (delayTimer['available_at'] != null ||
               delayTimer['available_at_iso'] != null ||
@@ -704,8 +787,10 @@ bool _gateHasUnlockTime(Map<String, dynamic>? gate) {
 bool canUpdateWorkflowTask(Map task) {
   if (MobileLiveTestWorkflow.skipProjectGates(task)) return true;
   if (isWorkflowDelayGated(task)) return false;
-  if (_falseyValue(task['can_update_workflow_task'])) return false;
-  if (_falseyValue(task['can_update'])) return false;
+  final allowed = task['workflow_can_update'] ??
+      task['can_update_workflow_task'] ??
+      task['can_update'];
+  if (allowed != null && _falseyValue(allowed)) return false;
   return true;
 }
 
@@ -738,12 +823,10 @@ String indentReasonBlockMessage(Map task) {
 bool isWorkflowCompleteAction(Map action) {
   final type = action['type']?.toString() ?? '';
   if (type == 'complete_button') return true;
-  final endpoint = (action['submit_endpoint'] ??
-          action['endpoint'] ??
-          action['url'] ??
-          '')
-      .toString()
-      .toLowerCase();
+  final endpoint =
+      (action['submit_endpoint'] ?? action['endpoint'] ?? action['url'] ?? '')
+          .toString()
+          .toLowerCase();
   return endpoint.contains('/complete');
 }
 
@@ -786,8 +869,7 @@ Map<String, dynamic> resolveWorkflowDelayGateData({
     return {
       'is_delay_gated': true,
       'available_at': action['available_at'],
-      'available_at_iso':
-          action['available_at_iso'] ?? action['available_at'],
+      'available_at_iso': action['available_at_iso'] ?? action['available_at'],
       'available_at_display': action['available_at_display'],
       'seconds_remaining': action['seconds_remaining'],
       'countdown_label': action['countdown_label'] ?? action['label'],
@@ -827,8 +909,8 @@ List<Map<String, dynamic>> filterVisibleWorkflowActions(
   final status = normalizeTaskStatusValue(task);
   final delayGated = isWorkflowDelayGated(task);
   final canUpdate = canUpdateWorkflowTask(task);
-  final isWaitingApproval = status == 'waiting_approval' ||
-      task['pending_manager_approval'] == true;
+  final isWaitingApproval =
+      status == 'waiting_approval' || task['pending_manager_approval'] == true;
   final isCompleted = kCompletedTaskStatuses.contains(status);
   final indentBlocksComplete = isIndentReasonBlockingComplete(task);
 
@@ -861,7 +943,8 @@ List<Map<String, dynamic>> filterVisibleWorkflowActions(
 
   // Hide Complete while linked indent reason blocks completion.
   if (indentBlocksComplete) {
-    result = result.where((action) => !isWorkflowCompleteAction(action)).toList();
+    result =
+        result.where((action) => !isWorkflowCompleteAction(action)).toList();
   }
 
   result = result
@@ -880,10 +963,10 @@ Future<Map<String, dynamic>> mergeWorkflowTaskDetail(
   final runId = _resolvedWorkflowItemRunIdFromTask(task);
   if (runId.isEmpty) return task;
 
+  String userId = '';
   try {
     final prefs = await SharedPreferences.getInstance();
-    final userId =
-        prefs.getString('userId') ?? prefs.getString('user_id') ?? '';
+    userId = prefs.getString('userId') ?? prefs.getString('user_id') ?? '';
     final apiToken = prefs.getString('api_token') ?? '';
     if (userId.isEmpty || apiToken.isEmpty) return task;
 
@@ -897,13 +980,19 @@ Future<Map<String, dynamic>> mergeWorkflowTaskDetail(
     );
 
     final response = await _workflowGet(
-          uri,
-          task,
-          headers: {'X-Api-Token': apiToken},
-        )
-        .timeout(const Duration(seconds: 20));
+      uri,
+      task,
+      headers: {'X-Api-Token': apiToken},
+    ).timeout(const Duration(seconds: 20));
 
-    if (response.statusCode < 200 || response.statusCode >= 300) return task;
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final cached =
+          await OfflineReadCache.instance.getWorkflowTaskDetail(userId, runId);
+      if (cached != null) {
+        return _applyWorkflowDetailPayload(task, runId, cached);
+      }
+      return task;
+    }
 
     dynamic decoded = jsonDecode(response.body);
     if (decoded is! Map || decoded['success'] == false) return task;
@@ -920,155 +1009,178 @@ Future<Map<String, dynamic>> mergeWorkflowTaskDetail(
       }
     }
 
-    final merged = Map<String, dynamic>.from(task);
-    merged['workflow_item_run_id'] = runId;
-
-    final existingGate = workflowDelayGate(merged);
-    final existingGated = isWorkflowDelayGated(merged);
-
-    final bool preViewOnly = isTaskViewOnly(task);
-    for (final key in const [
-      'workflow_status',
-      'workflow_status_label',
-      'can_update',
-      'can_update_workflow_task',
-      'can_approve_workflow_task',
-      'can_complete_workflow_task',
-      'can_complete',
-      'view_only',
-      'indent_reason_blocks_complete',
-      'indent_reason_block_message',
-      'pending_manager_approval',
-      'is_workflow_approval_task',
-      'workflow_actions',
-      'workflow_task_actions',
-      'workflow_action_responses',
-      'workflow_prior_picture_choice_lists',
-      'skip_project_gates',
-      'test_mode',
-      'test_execution',
-      'mandatory_uploads_pending',
-      'workflow_mandatory_upload_block_msg',
-    ]) {
-      if (payload[key] != null) {
-        merged[key] = payload[key];
-      }
-    }
-    if (preViewOnly || isTaskViewOnly(merged)) {
-      merged['view_only'] = true;
-      merged['is_assigned_to_me'] = false;
-      merged['can_complete'] = false;
-      merged['can_mark_complete'] = false;
-      merged['can_update'] = false;
-      merged['can_update_workflow_task'] = false;
-      merged['can_complete_workflow_task'] = false;
-      merged['can_approve_workflow_task'] = false;
-      merged['is_workflow_approval_task'] = false;
-    }
-
-    final incomingGateRaw =
-        payload['workflow_delay_gate'] ?? payload['workflowDelayGate'];
-    Map<String, dynamic>? incomingGate;
-    if (incomingGateRaw is String && incomingGateRaw.trim().isNotEmpty) {
-      try {
-        final parsed = jsonDecode(incomingGateRaw);
-        if (parsed is Map) incomingGate = Map<String, dynamic>.from(parsed);
-      } catch (_) {}
-    } else if (incomingGateRaw is Map) {
-      incomingGate = Map<String, dynamic>.from(incomingGateRaw);
-    }
-
-    if (incomingGate != null) {
-      final incomingGated = _truthyValue(
-        incomingGate['is_delay_gated'] ?? incomingGate['isDelayGated'],
-      );
-      final incomingRemaining = workflowDelayRemainingSeconds(incomingGate);
-      final existingRemaining = workflowDelayRemainingSeconds(existingGate);
-
-      // Unlock time already passed — force clear local gate even if API is slow.
-      if (incomingGated &&
-          _gateHasUnlockTime(incomingGate) &&
-          incomingRemaining <= 0) {
-        incomingGate = Map<String, dynamic>.from(incomingGate)
-          ..['is_delay_gated'] = false
-          ..['seconds_remaining'] = 0;
-        print(
-          '[WorkflowTaskDetail] unlock time passed — clearing gate locally '
-          'item_run_id=$runId',
-        );
-      }
-
-      // Never clobber a still-active list gate with a bare ungated detail stub
-      // while unlock time is still in the future.
-      if (!_truthyValue(incomingGate['is_delay_gated']) &&
-          existingGated &&
-          existingRemaining > 0) {
-        print(
-          '[WorkflowTaskDetail] keeping list delay gate over ungated detail '
-          'item_run_id=$runId existing=$existingGate incoming=$incomingGate',
-        );
-        merged['workflow_delay_gate'] = existingGate;
-      } else {
-        merged['workflow_delay_gate'] = incomingGate;
-      }
-    }
-
-    // Drop synthetic delay_timer once unlock time has passed.
-    if (!isWorkflowDelayGated(merged)) {
-      for (final key in const ['workflow_actions', 'workflow_task_actions']) {
-        final list = _mapListFlexible(merged[key]);
-        if (list.isEmpty) continue;
-        final filtered = list
-            .where((a) => a['type']?.toString() != 'delay_timer')
-            .toList();
-        if (filtered.length != list.length) {
-          merged[key] = filtered;
-        }
-      }
-    }
-
-    // Indent purpose must not keep Complete locked.
-    for (final key in const ['workflow_actions', 'workflow_task_actions']) {
-      final list = _mapListFlexible(merged[key]);
-      if (list.isEmpty) continue;
-      merged[key] = list.map((action) {
-        if (!isWorkflowCompleteAction(action)) return action;
-        if (!isIndentPurposeCompleteLock(merged, action)) return action;
-        final copy = Map<String, dynamic>.from(action);
-        copy['blocked'] = false;
-        copy['blocked_message'] = '';
-        return copy;
-      }).toList();
-    }
-
-    if (payload['status'] != null) {
-      merged['workflow_status'] = payload['status'];
-      merged['status'] = payload['status'];
-    }
-    if (payload['item_run_id'] != null) {
-      merged['workflow_item_run_id'] = payload['item_run_id'];
-    }
-
-    final gate = workflowDelayGate(merged);
-    print(
-      '[WorkflowTaskDetail] item_run_id=$runId '
-      'is_delay_gated=${gate?['is_delay_gated']} '
-      'status_label=${merged['workflow_status_label']} '
-      'can_update=${merged['can_update_workflow_task'] ?? merged['can_update']} '
-      'can_complete=${merged['can_complete_workflow_task']} '
-      'indent_reason_blocks=${merged['indent_reason_blocks_complete']} '
-      'seconds_remaining=${gate?['seconds_remaining']} '
-      'available_at=${gate?['available_at_iso'] ?? gate?['available_at']} '
-      'actions=${workflowActionsFromTask(merged).map((a) => '${a['type']}:${a['blocked']}').toList()} '
-      'computed_gated=${isWorkflowDelayGated(merged)}',
+    unawaited(
+      OfflineReadCache.instance.putWorkflowTaskDetail(userId, runId, payload),
     );
-
-    return MobileLiveTestWorkflow.applySkipProjectGates(merged);
+    return _applyWorkflowDetailPayload(task, runId, payload);
   } catch (e) {
     if (e is SessionInvalidatedException) rethrow;
     print('[WorkflowTaskDetail] fetch failed: $e');
+    if (userId.isNotEmpty) {
+      final cached =
+          await OfflineReadCache.instance.getWorkflowTaskDetail(userId, runId);
+      if (cached != null) {
+        return _applyWorkflowDetailPayload(task, runId, cached);
+      }
+    }
     return task;
   }
+}
+
+Map<String, dynamic> _applyWorkflowDetailPayload(
+  Map<String, dynamic> task,
+  String runId,
+  Map<String, dynamic> payload,
+) {
+  final merged = Map<String, dynamic>.from(task);
+  merged['workflow_item_run_id'] = runId;
+
+  final existingGate = workflowDelayGate(merged);
+  final existingGated = isWorkflowDelayGated(merged);
+
+  final bool preViewOnly = isTaskViewOnly(task);
+  for (final key in const [
+    'workflow_status',
+    'workflow_status_label',
+    'can_update',
+    'can_update_workflow_task',
+    'workflow_can_update',
+    'can_approve_workflow_task',
+    'workflow_can_approve',
+    'workflow_is_approval_task',
+    'can_complete_workflow_task',
+    'can_complete',
+    'view_only',
+    'indent_reason_blocks_complete',
+    'indent_reason_block_message',
+    'pending_manager_approval',
+    'is_workflow_approval_task',
+    'workflow_actions',
+    'workflow_task_actions',
+    'workflow_action_responses',
+    'workflow_prior_picture_choice_lists',
+    'skip_project_gates',
+    'test_mode',
+    'test_execution',
+    'mandatory_uploads_pending',
+    'workflow_mandatory_upload_block_msg',
+  ]) {
+    if (payload[key] != null) {
+      merged[key] = payload[key];
+    }
+  }
+  final payloadGrantsWorkflowAccess =
+      _truthyValue(payload['workflow_can_update']) ||
+          _truthyValue(payload['workflow_can_approve']);
+  if ((preViewOnly && !payloadGrantsWorkflowAccess) || isTaskViewOnly(merged)) {
+    merged['view_only'] = true;
+    merged['is_assigned_to_me'] = false;
+    merged['can_complete'] = false;
+    merged['can_mark_complete'] = false;
+    merged['can_update'] = false;
+    merged['can_update_workflow_task'] = false;
+    merged['can_complete_workflow_task'] = false;
+    merged['can_approve_workflow_task'] = false;
+    merged['is_workflow_approval_task'] = false;
+  }
+
+  final incomingGateRaw =
+      payload['workflow_delay_gate'] ?? payload['workflowDelayGate'];
+  Map<String, dynamic>? incomingGate;
+  if (incomingGateRaw is String && incomingGateRaw.trim().isNotEmpty) {
+    try {
+      final parsed = jsonDecode(incomingGateRaw);
+      if (parsed is Map) incomingGate = Map<String, dynamic>.from(parsed);
+    } catch (_) {}
+  } else if (incomingGateRaw is Map) {
+    incomingGate = Map<String, dynamic>.from(incomingGateRaw);
+  }
+
+  if (incomingGate != null) {
+    final incomingGated = _truthyValue(
+      incomingGate['is_delay_gated'] ?? incomingGate['isDelayGated'],
+    );
+    final incomingRemaining = workflowDelayRemainingSeconds(incomingGate);
+    final existingRemaining = workflowDelayRemainingSeconds(existingGate);
+
+    // Unlock time already passed — force clear local gate even if API is slow.
+    if (incomingGated &&
+        _gateHasUnlockTime(incomingGate) &&
+        incomingRemaining <= 0) {
+      incomingGate = Map<String, dynamic>.from(incomingGate)
+        ..['is_delay_gated'] = false
+        ..['seconds_remaining'] = 0;
+      print(
+        '[WorkflowTaskDetail] unlock time passed — clearing gate locally '
+        'item_run_id=$runId',
+      );
+    }
+
+    // Never clobber a still-active list gate with a bare ungated detail stub
+    // while unlock time is still in the future.
+    if (!_truthyValue(incomingGate['is_delay_gated']) &&
+        existingGated &&
+        existingRemaining > 0) {
+      print(
+        '[WorkflowTaskDetail] keeping list delay gate over ungated detail '
+        'item_run_id=$runId existing=$existingGate incoming=$incomingGate',
+      );
+      merged['workflow_delay_gate'] = existingGate;
+    } else {
+      merged['workflow_delay_gate'] = incomingGate;
+    }
+  }
+
+  // Drop synthetic delay_timer once unlock time has passed.
+  if (!isWorkflowDelayGated(merged)) {
+    for (final key in const ['workflow_actions', 'workflow_task_actions']) {
+      final list = _mapListFlexible(merged[key]);
+      if (list.isEmpty) continue;
+      final filtered =
+          list.where((a) => a['type']?.toString() != 'delay_timer').toList();
+      if (filtered.length != list.length) {
+        merged[key] = filtered;
+      }
+    }
+  }
+
+  // Indent purpose must not keep Complete locked.
+  for (final key in const ['workflow_actions', 'workflow_task_actions']) {
+    final list = _mapListFlexible(merged[key]);
+    if (list.isEmpty) continue;
+    merged[key] = list.map((action) {
+      if (!isWorkflowCompleteAction(action)) return action;
+      if (!isIndentPurposeCompleteLock(merged, action)) return action;
+      final copy = Map<String, dynamic>.from(action);
+      copy['blocked'] = false;
+      copy['blocked_message'] = '';
+      return copy;
+    }).toList();
+  }
+
+  if (payload['status'] != null) {
+    merged['workflow_status'] = payload['status'];
+    merged['status'] = payload['status'];
+  }
+  if (payload['item_run_id'] != null) {
+    merged['workflow_item_run_id'] = payload['item_run_id'];
+  }
+
+  final gate = workflowDelayGate(merged);
+  print(
+    '[WorkflowTaskDetail] item_run_id=$runId '
+    'is_delay_gated=${gate?['is_delay_gated']} '
+    'status_label=${merged['workflow_status_label']} '
+    'can_update=${merged['can_update_workflow_task'] ?? merged['can_update']} '
+    'can_complete=${merged['can_complete_workflow_task']} '
+    'indent_reason_blocks=${merged['indent_reason_blocks_complete']} '
+    'seconds_remaining=${gate?['seconds_remaining']} '
+    'available_at=${gate?['available_at_iso'] ?? gate?['available_at']} '
+    'actions=${workflowActionsFromTask(merged).map((a) => '${a['type']}:${a['blocked']}').toList()} '
+    'computed_gated=${isWorkflowDelayGated(merged)}',
+  );
+
+  return MobileLiveTestWorkflow.applySkipProjectGates(merged);
 }
 
 bool isTaskCompletedStatus(Map task) {
@@ -1151,6 +1263,10 @@ List<dynamic> filterTasksForProjectAndAssignee(
 }
 
 bool isTaskViewOnly(Map task) {
+  if (_truthyValue(task['workflow_can_update']) ||
+      _truthyValue(task['workflow_can_approve'])) {
+    return false;
+  }
   if (_truthyValue(task['view_only'])) return true;
   if (task.containsKey('is_assigned_to_me') &&
       _falseyValue(task['is_assigned_to_me'])) {
@@ -1186,14 +1302,30 @@ List<dynamic> filterProjectPendingTasksForViewer(
       continue;
     }
     final copy = Map<String, dynamic>.from(raw);
+    final hasWorkflowPermission = _truthyValue(copy['workflow_can_update']) ||
+        _truthyValue(copy['workflow_can_approve']);
     final bool belongs;
-    if (copy.containsKey('is_assigned_to_me')) {
+    if (hasWorkflowPermission) {
+      belongs = true;
+    } else if (copy.containsKey('is_assigned_to_me')) {
       belongs = _truthyValue(copy['is_assigned_to_me']);
     } else if (copy.containsKey('view_only')) {
       belongs = !_truthyValue(copy['view_only']);
     } else {
       belongs =
           isTaskAssignedToUser(copy, userId) || isWorkflowReviewerTask(copy);
+    }
+    if (copy['workflow_can_update'] != null) {
+      copy['can_update_workflow_task'] =
+          _truthyValue(copy['workflow_can_update']);
+    }
+    if (copy['workflow_can_approve'] != null) {
+      copy['can_approve_workflow_task'] =
+          _truthyValue(copy['workflow_can_approve']);
+    }
+    if (copy['workflow_is_approval_task'] != null) {
+      copy['is_workflow_approval_task'] =
+          _truthyValue(copy['workflow_is_approval_task']);
     }
     copy['is_assigned_to_me'] = belongs;
     copy['view_only'] = !belongs;
@@ -1206,6 +1338,9 @@ List<dynamic> filterProjectPendingTasksForViewer(
       copy['can_complete_workflow_task'] = false;
       copy['can_approve_workflow_task'] = false;
       copy['is_workflow_approval_task'] = false;
+      copy['workflow_can_update'] = false;
+      copy['workflow_can_approve'] = false;
+      copy['workflow_is_approval_task'] = false;
     }
     out.add(copy);
   }
@@ -1369,7 +1504,8 @@ String? indentSiteProofTaskVendorId(Map<String, dynamic> task) {
   }
   final nested = task['workflow_item_result'];
   if (nested is Map && nested['spawn_meta'] is Map) {
-    final v = (nested['spawn_meta'] as Map)['vendor_id']?.toString().trim() ?? '';
+    final v =
+        (nested['spawn_meta'] as Map)['vendor_id']?.toString().trim() ?? '';
     if (v.isNotEmpty) return v;
   }
   final ctx = task['context'] ?? task['context_json'];
@@ -1413,8 +1549,7 @@ Future<Map<String, dynamic>?> findIndentSiteProofTask({
       final taskRun = _resolvedWorkflowItemRunIdFromTask(task);
       // Exact vendor only — empty taskVendor must not match a wanted vendor
       // (otherwise a completed sibling can be selected for the open card).
-      final vendorOk =
-          wantVendor.isEmpty || taskVendor == wantVendor;
+      final vendorOk = wantVendor.isEmpty || taskVendor == wantVendor;
       final runOk = wantRun.isEmpty || taskRun == wantRun;
       if (wantRun.isNotEmpty && taskRun == wantRun) {
         if (isTaskCompletedStatus(task)) {
@@ -1459,8 +1594,7 @@ Future<Map<String, dynamic>?> findIndentSiteProofTask({
     }
     if (wantVendor.isNotEmpty) {
       // Prefer exact vendor match; do not fall back to another vendor's task.
-      return vendorMatch ??
-          (includeCompleted ? vendorCompletedMatch : null);
+      return vendorMatch ?? (includeCompleted ? vendorCompletedMatch : null);
     }
     return match ?? (includeCompleted ? completedMatch : null);
   }
@@ -1534,9 +1668,8 @@ Future<void> openIndentSiteProofForIndent(
     return;
   }
 
-  final preferred = preferredTask == null
-      ? null
-      : Map<String, dynamic>.from(preferredTask);
+  final preferred =
+      preferredTask == null ? null : Map<String, dynamic>.from(preferredTask);
   final resolvedVendor = (vendorId ?? '').trim().isNotEmpty
       ? vendorId!.trim()
       : (preferred == null
@@ -1635,8 +1768,7 @@ Future<void> openIndentSiteProofForIndent(
     final priorRunId = task == null
         ? resolvedRunHint
         : _resolvedWorkflowItemRunIdFromTask(resolvedTask);
-    final usePriorRunId =
-        priorRunId.isNotEmpty &&
+    final usePriorRunId = priorRunId.isNotEmpty &&
         (task == null || !isTaskCompletedStatus(resolvedTask));
 
     if (!context.mounted) return;
@@ -1722,14 +1854,16 @@ Future<bool> _tryOpenMultiMaterialSiteProofIfNeeded({
   Future<void> Function(String taskId)? onTaskFinished,
 }) async {
   ApprovedPo? po;
-  try {
-    po = await ApprovedPoService().fetchDetail(int.parse(indentId));
-  } catch (e) {
-    print(
-      '[SiteProof] approved PO detail fetch failed indent=$indentId '
-      'error=$e — defaulting to multi-material wizard',
-    );
-    po = null;
+  if (await OfflineUploads.instance.isOnline()) {
+    try {
+      po = await ApprovedPoService().fetchDetail(int.parse(indentId));
+    } catch (e) {
+      print(
+        '[SiteProof] approved PO detail fetch failed indent=$indentId '
+        'error=$e — defaulting to multi-material wizard',
+      );
+      po = null;
+    }
   }
 
   // Explicit single only → caller may open legacy locked-steps.
@@ -1794,6 +1928,8 @@ class MyTasksScreen extends StatefulWidget {
   State<MyTasksScreen> createState() => _MyTasksScreenState();
 }
 
+enum _TaskTypeTab { all, general, purchaseOrder }
+
 bool _matchesFocusTask(Map task, String focusId) {
   final wanted = focusId.trim();
   if (wanted.isEmpty) return false;
@@ -1827,7 +1963,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   String? _selectedProjectId;
   String? _selectedProjectName;
   bool _showAssignedToMeOnly = false;
-  bool _showCreatedByMeOnly = false;
+  _TaskTypeTab _selectedTaskTypeTab = _TaskTypeTab.all;
 
   // Team tasks (hierarchy): PM / PC / APC see their juniors' tasks too.
   bool _teamScope = false;
@@ -1855,8 +1991,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   bool get _hasActiveFilters =>
       _selectedProjectId != null ||
       _selectedTeamMemberId != null ||
-      _showAssignedToMeOnly ||
-      _showCreatedByMeOnly;
+      _showAssignedToMeOnly;
 
   /// Team Tasks tab has been removed for all roles.
   bool get _showTeamTab => false;
@@ -1872,7 +2007,10 @@ class _MyTasksScreenState extends State<MyTasksScreen>
         task['note'],
         task['updated_at'],
         task['can_update_workflow_task'],
+        task['workflow_can_update'],
         task['can_approve_workflow_task'],
+        task['workflow_can_approve'],
+        task['workflow_is_approval_task'],
         task['can_complete_workflow_task'],
         task['indent_reason_blocks_complete'],
         task['indent_reason_block_message'],
@@ -1923,6 +2061,9 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       });
     });
     _loadCurrentUserId();
+    if (_tasks.isEmpty) {
+      unawaited(_hydrateTasksFromDiskIfEmpty());
+    }
     if (widget.onRefresh == null) {
       unawaited(_reloadOutstandingPaymentTask());
     }
@@ -1931,6 +2072,49 @@ class _MyTasksScreenState extends State<MyTasksScreen>
         _refreshTasks();
       });
     }
+  }
+
+  Future<void> _hydrateTasksFromDiskIfEmpty() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final userId =
+          (prefs.getString('userId') ?? prefs.getString('user_id') ?? '')
+              .trim();
+      final role = (prefs.getString('role') ?? '').trim().toLowerCase();
+      final projectId = prefs.getString('project_id')?.trim();
+      if (userId.isEmpty) return;
+
+      final isClient = role == 'client';
+      final provider = DataProvider();
+      final hydrated = await provider.hydrateUserTasksFromCache(
+        projectId: projectId,
+        applyProjectId: isClient,
+      );
+      if (!hydrated || !mounted || _tasks.isNotEmpty) return;
+
+      final cachedSop = projectId != null && projectId.isNotEmpty
+          ? provider.cachedSalesSopId(projectId)
+          : null;
+      final filtered = filterTasksForProjectAndAssignee(
+        provider.cachedUserTasks,
+        userId: userId,
+        projectId: isClient ? projectId : null,
+        alsoMatchProjectIds: [
+          if (cachedSop != null && cachedSop.isNotEmpty) cachedSop,
+        ],
+      );
+      if (filtered.isEmpty || !mounted || _tasks.isNotEmpty) return;
+
+      setState(() {
+        _tasks = List<dynamic>.from(filtered);
+        _seedOutstandingFrom(_tasks);
+        pinClearOutstandingPaymentTask(
+          _tasks,
+          outstandingAmount: _totalOutstanding,
+        );
+        _tasksSignature = _tasksListSignature(_tasks);
+      });
+    } catch (_) {}
   }
 
   @override
@@ -2019,8 +2203,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {
-      _currentUserId =
-          prefs.getString('userId') ?? prefs.getString('user_id');
+      _currentUserId = prefs.getString('userId') ?? prefs.getString('user_id');
       _currentUserRole = prefs.getString('role');
       _teamRoleEligible = false;
     });
@@ -2116,6 +2299,10 @@ class _MyTasksScreenState extends State<MyTasksScreen>
             }
 
             if (!team && _showAssignedToMeOnly && _currentUserId != null) {
+              if (_isProjectCoordinationRole(_currentUserRole) &&
+                  isIndentPoSiteProofTask(task)) {
+                return false;
+              }
               if (!isTaskAssignedToUser(task, _currentUserId!)) return false;
             }
 
@@ -2123,13 +2310,6 @@ class _MyTasksScreenState extends State<MyTasksScreen>
               if (!isTaskAssignedToUser(task, _selectedTeamMemberId!)) {
                 return false;
               }
-            }
-
-            if (_showCreatedByMeOnly && _currentUserId != null) {
-              final userId = task['user_id']?.toString() ??
-                  task['created_by']?.toString() ??
-                  '';
-              if (userId != _currentUserId) return false;
             }
           }
 
@@ -2207,8 +2387,23 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       }
     }
 
-    collect(team ? _teamTasks : _tasks);
-    if (team) {
+    final scopedTasks = (team ? _teamTasks : _tasks).where((raw) {
+      if (raw is! Map) return false;
+      if (team && _selectedTeamMemberId != null &&
+          !isTaskAssignedToUser(raw, _selectedTeamMemberId!)) {
+        return false;
+      }
+      if (!team && _showAssignedToMeOnly && _currentUserId != null) {
+        if (_isProjectCoordinationRole(_currentUserRole) &&
+            isIndentPoSiteProofTask(raw)) {
+          return false;
+        }
+        if (!isTaskAssignedToUser(raw, _currentUserId!)) return false;
+      }
+      return !shouldHideIndentProofReviewTask(raw, _currentUserRole);
+    });
+    collect(scopedTasks);
+    if (team && _selectedTeamMemberId == null) {
       for (final p in _teamProjects) {
         byId.putIfAbsent(p.projectId, () => p.projectName);
       }
@@ -2226,6 +2421,75 @@ class _MyTasksScreenState extends State<MyTasksScreen>
           label: e.value.isEmpty ? 'Project ${e.key}' : e.value,
         ),
     ];
+  }
+
+  Widget _buildTaskTypeTab({
+    required _TaskTypeTab tab,
+    required String label,
+    required IconData icon,
+  }) {
+    final selected = _selectedTaskTypeTab == tab;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(15),
+        onTap: () => setState(() => _selectedTaskTypeTab = tab),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+          height: 54,
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+          decoration: BoxDecoration(
+            gradient: selected
+                ? const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF8B5CF6), Color(0xFF6D28D9)],
+                  )
+                : null,
+            borderRadius: BorderRadius.circular(13),
+            boxShadow: selected
+                ? const [
+                    BoxShadow(
+                      color: Color(0x4D7C3AED),
+                      blurRadius: 8,
+                      offset: Offset(0, 3),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 21,
+                color: selected ? Colors.white : _premiumMuted,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: selected ? Colors.white : _premiumInk,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _pickProject() async {
@@ -2302,9 +2566,8 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   }
 
   Future<void> _showFilterSheet() async {
-    await DataProvider().reloadData(force: false);
+    if (_currentUserId == null) await _loadCurrentUserId();
     if (!mounted) return;
-    final projects = List<dynamic>.from(DataProvider().projects);
 
     await showModalBottomSheet<void>(
       context: context,
@@ -2313,6 +2576,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (context, setSheetState) {
+            final projects = _projectOptions(team: _isTeamScope);
             Widget filterChip({
               required String label,
               required IconData icon,
@@ -2331,9 +2595,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                         : AppTheme.darkBackgroundPrimaryLight,
                     borderRadius: BorderRadius.circular(20),
                     border: Border.all(
-                      color: selected
-                          ? kTaskNavy
-                          : kTaskBorder,
+                      color: selected ? kTaskNavy : kTaskBorder,
                     ),
                   ),
                   child: Row(
@@ -2342,13 +2604,16 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                       Icon(
                         icon,
                         size: 14,
-                        color: selected ? AppTheme.darkTextPrimary : _premiumMuted,
+                        color:
+                            selected ? AppTheme.darkTextPrimary : _premiumMuted,
                       ),
                       const SizedBox(width: 6),
                       Text(
                         label,
                         style: TextStyle(
-                          color: selected ? AppTheme.darkTextPrimary : _premiumMuted,
+                          color: selected
+                              ? AppTheme.darkTextPrimary
+                              : _premiumMuted,
                           fontSize: 12,
                           fontWeight:
                               selected ? FontWeight.w700 : FontWeight.w500,
@@ -2400,7 +2665,6 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                                 _selectedTeamMemberId = null;
                                 _selectedTeamMemberName = null;
                                 _showAssignedToMeOnly = false;
-                                _showCreatedByMeOnly = false;
                               });
                               setState(() {});
                             },
@@ -2413,8 +2677,7 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                             ),
                           ),
                         IconButton(
-                          icon: Icon(Icons.close_rounded,
-                              color: _premiumMuted),
+                          icon: Icon(Icons.close_rounded, color: _premiumMuted),
                           onPressed: () => Navigator.pop(context),
                         ),
                       ],
@@ -2435,17 +2698,6 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                             onTap: () {
                               setSheetState(() {
                                 _showAssignedToMeOnly = !_showAssignedToMeOnly;
-                              });
-                              setState(() {});
-                            },
-                          ),
-                          filterChip(
-                            label: 'Created by me',
-                            icon: Icons.edit_outlined,
-                            selected: _showCreatedByMeOnly,
-                            onTap: () {
-                              setSheetState(() {
-                                _showCreatedByMeOnly = !_showCreatedByMeOnly;
                               });
                               setState(() {});
                             },
@@ -2471,17 +2723,12 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                   Expanded(
                     child: ListView.builder(
                       padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
-                      itemCount: projects.length + 1,
+                      itemCount: projects.length,
                       itemBuilder: (context, index) {
-                        final isAll = index == 0;
-                        final project =
-                            isAll ? null : projects[index - 1] as Map?;
-                        final projectId =
-                            isAll ? null : project?['id']?.toString();
-                        final projectName = isAll
-                            ? 'All projects'
-                            : (project?['name']?.toString() ??
-                                'Unnamed project');
+                        final project = projects[index];
+                        final isAll = project.id == null;
+                        final projectId = project.id;
+                        final projectName = project.label;
                         final isSelected = isAll
                             ? _selectedProjectId == null
                             : _selectedProjectId == projectId;
@@ -2670,24 +2917,44 @@ class _MyTasksScreenState extends State<MyTasksScreen>
   @override
   Widget build(BuildContext context) {
     final isTeamScope = _isTeamScope;
-    final myPendingTasks = _pendingTasks;
-    final myCompletedTasks = _completedTasks;
-    final teamPendingTasks = _showTeamTab ? _teamPendingTasks : const <Map<String, dynamic>>[];
-    final teamCompletedTasks = _showTeamTab ? _teamCompletedTasks : const <Map<String, dynamic>>[];
+    final rawMyPendingTasks = _pendingTasks;
+    final rawMyCompletedTasks = _completedTasks;
+    final teamPendingTasks =
+        _showTeamTab ? _teamPendingTasks : const <Map<String, dynamic>>[];
+    final teamCompletedTasks =
+        _showTeamTab ? _teamCompletedTasks : const <Map<String, dynamic>>[];
+    final showTeamTab = _showTeamTab && !widget.embedded;
+    final showTaskTypeTabs =
+        !widget.embedded && _supportsTaskTypeTabs(_currentUserRole);
+    List<Map<String, dynamic>> applyTaskTypeTab(
+      List<Map<String, dynamic>> tasks,
+    ) {
+      if (!showTaskTypeTabs || _selectedTaskTypeTab == _TaskTypeTab.all) {
+        return tasks;
+      }
+      if (_selectedTaskTypeTab == _TaskTypeTab.purchaseOrder) {
+        return tasks.where(_isPurchaseOrderTask).toList();
+      }
+      return tasks
+          .where((task) =>
+              !_isPurchaseOrderTask(task) && !_isPaymentProofTask(task))
+          .toList();
+    }
+
+    final myPendingTasks = applyTaskTypeTab(rawMyPendingTasks);
+    final myCompletedTasks = applyTaskTypeTab(rawMyCompletedTasks);
     final pendingTasks = isTeamScope ? teamPendingTasks : myPendingTasks;
     final completedTasks = isTeamScope ? teamCompletedTasks : myCompletedTasks;
-    final showTeamTab = _showTeamTab && !widget.embedded;
     final combinedPending =
         myPendingTasks.length + (showTeamTab ? teamPendingTasks.length : 0);
-    final combinedCompleted = myCompletedTasks.length +
-        (showTeamTab ? teamCompletedTasks.length : 0);
+    final combinedCompleted =
+        myCompletedTasks.length + (showTeamTab ? teamCompletedTasks.length : 0);
 
     // Match ThemedScaffold: white only on the dark admin chrome; otherwise the
     // app bar is the (light in light mode) surface, so use the primary text.
-    final appBarFg =
-        DashboardChrome.of(context) == DashboardChromeStyle.admin
-            ? Colors.white
-            : AppTheme.darkTextPrimary;
+    final appBarFg = DashboardChrome.of(context) == DashboardChromeStyle.admin
+        ? Colors.white
+        : AppTheme.darkTextPrimary;
 
     final hasSearchQuery = _searchController.text.trim().isNotEmpty;
     final emptyPendingMessage = hasSearchQuery || _hasActiveFilters
@@ -2922,13 +3189,40 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                           setState(() => _showAssignedToMeOnly = false);
                         },
                       ),
-                    if (_showCreatedByMeOnly)
-                      _ActiveFilterChip(
-                        label: 'Created by me',
-                        onClear: () {
-                          setState(() => _showCreatedByMeOnly = false);
-                        },
-                      ),
+                  ],
+                ),
+              ),
+            ),
+          if (showTaskTypeTabs)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+              child: Container(
+                height: 60,
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: AppTheme.darkBackgroundPrimaryLight,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: const Color(0xFF5B4B86).withOpacity(0.42),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    _buildTaskTypeTab(
+                      tab: _TaskTypeTab.all,
+                      label: 'All Tasks',
+                      icon: Icons.layers_rounded,
+                    ),
+                    _buildTaskTypeTab(
+                      tab: _TaskTypeTab.general,
+                      label: 'General Tasks',
+                      icon: Icons.task_alt_rounded,
+                    ),
+                    _buildTaskTypeTab(
+                      tab: _TaskTypeTab.purchaseOrder,
+                      label: 'PO Tasks',
+                      icon: Icons.inventory_2_outlined,
+                    ),
                   ],
                 ),
               ),
@@ -2983,7 +3277,9 @@ class _MyTasksScreenState extends State<MyTasksScreen>
                       ? teamPendingTasks.length
                       : teamCompletedTasks.length;
                   final teamCountLabel =
-                      (!_teamLoadedOnce && _teamError == null) ? '…' : '$teamCount';
+                      (!_teamLoadedOnce && _teamError == null)
+                          ? '…'
+                          : '$teamCount';
                   return TaskScopeToggle(
                     myLabel: 'My tasks ($myCount)',
                     teamLabel: 'Team tasks ($teamCountLabel)',
@@ -3137,7 +3433,7 @@ class _TaskList extends StatelessWidget {
     required this.onWorkflowActionCompleted,
     this.onWorkflowTaskFinished,
     this.onClearOutstandingPaymentClosed,
-        this.showWorkflowActions = true,
+    this.showWorkflowActions = true,
     this.focusTaskId,
   });
 
@@ -3260,8 +3556,7 @@ class _TaskCardState extends State<_TaskCard> {
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {
-      _currentUserId =
-          prefs.getString('userId') ?? prefs.getString('user_id');
+      _currentUserId = prefs.getString('userId') ?? prefs.getString('user_id');
       _currentUserRole = prefs.getString('role');
     });
   }
@@ -3270,7 +3565,6 @@ class _TaskCardState extends State<_TaskCard> {
 
   bool get _showPaymentProofMenu =>
       _isClientUser && isClientUploadStagePaymentProofTask(_task);
-
 
   Future<void> _approveNtBill() async {
     if (_isApprovingNtBill) return;
@@ -3447,13 +3741,12 @@ class _TaskCardState extends State<_TaskCard> {
           next[key] = list
               .where((a) => a['type']?.toString() != 'delay_timer')
               .map((a) {
-                final copy = Map<String, dynamic>.from(a);
-                if (_truthyValue(copy['blocked'])) {
-                  copy['blocked'] = false;
-                }
-                return copy;
-              })
-              .toList();
+            final copy = Map<String, dynamic>.from(a);
+            if (_truthyValue(copy['blocked'])) {
+              copy['blocked'] = false;
+            }
+            return copy;
+          }).toList();
         }
         next['can_update_workflow_task'] = true;
         if (next.containsKey('can_update')) next['can_update'] = true;
@@ -3539,14 +3832,11 @@ class _TaskCardState extends State<_TaskCard> {
         ),
       ],
       if (showIndentReasonBanner) ...[
-        if (showStatusEditor || showDelayGateBanner)
-          const SizedBox(height: 10),
+        if (showStatusEditor || showDelayGateBanner) const SizedBox(height: 10),
         _IndentReasonBlockBanner(message: indentReasonMessage),
       ],
       if (uploadedPhotos.isNotEmpty) ...[
-        if (showStatusEditor ||
-            showDelayGateBanner ||
-            showIndentReasonBanner)
+        if (showStatusEditor || showDelayGateBanner || showIndentReasonBanner)
           const SizedBox(height: 10),
         _UploadedPhotosSection(photos: uploadedPhotos),
       ],
@@ -3575,8 +3865,7 @@ class _TaskCardState extends State<_TaskCard> {
           !kCompletedTaskStatuses.contains(status)) ...[
         const SizedBox(height: 10),
         _IndentReviewApproveLaunchCard(
-          actionLabel: (indentApproveStageLabel(task) ?? '')
-                      .toLowerCase() ==
+          actionLabel: (indentApproveStageLabel(task) ?? '').toLowerCase() ==
                   'unapproved'
               ? 'Review & approve'
               : 'Check & approve',
@@ -3903,22 +4192,21 @@ class _TaskCardState extends State<_TaskCard> {
       }
 
       final response = await _workflowPost(
-            _workflowRequestUri(
-              '/API/workflow/item-runs/$runId/complete',
-              _task,
-            ),
-            _task,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Api-Token': apiToken,
-            },
-            body: jsonEncode({
-              'user_id': userId,
-              'api_token': apiToken,
-              'action_id': actionId,
-            }),
-          )
-          .timeout(const Duration(seconds: 30));
+        _workflowRequestUri(
+          '/API/workflow/item-runs/$runId/complete',
+          _task,
+        ),
+        _task,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Token': apiToken,
+        },
+        body: jsonEncode({
+          'user_id': userId,
+          'api_token': apiToken,
+          'action_id': actionId,
+        }),
+      ).timeout(const Duration(seconds: 30));
 
       dynamic decoded;
       try {
@@ -4013,17 +4301,16 @@ class _TaskCardState extends State<_TaskCard> {
         throw Exception('Missing credentials. Please log in again.');
       }
 
-      final response = await http
-          .post(
-            Uri.parse('https://office.buildahome.in/API/delete_task'),
-            body: {
-              'task_id': taskId.toString(),
-              'api_token': apiToken,
-            },
-          )
-          .timeout(const Duration(seconds: 20));
+      final response = await http.post(
+        Uri.parse('https://office.buildahome.in/API/delete_task'),
+        body: {
+          'task_id': taskId.toString(),
+          'api_token': apiToken,
+        },
+      ).timeout(const Duration(seconds: 20));
 
-      final decoded = response.statusCode == 200 ? jsonDecode(response.body) : null;
+      final decoded =
+          response.statusCode == 200 ? jsonDecode(response.body) : null;
       if (decoded is! Map || decoded['success'] != true) {
         throw Exception(
           decoded is Map
@@ -4082,18 +4369,17 @@ class _TaskCardState extends State<_TaskCard> {
         throw Exception('Missing credentials. Please log in again.');
       }
 
-      final response = await http
-          .post(
-            Uri.parse('https://office.buildahome.in/API/update_task_status'),
-            body: {
-              'task_id': taskId.toString(),
-              'status': newStatus,
-              'api_token': apiToken,
-            },
-          )
-          .timeout(const Duration(seconds: 20));
+      final response = await http.post(
+        Uri.parse('https://office.buildahome.in/API/update_task_status'),
+        body: {
+          'task_id': taskId.toString(),
+          'status': newStatus,
+          'api_token': apiToken,
+        },
+      ).timeout(const Duration(seconds: 20));
 
-      final decoded = response.statusCode == 200 ? jsonDecode(response.body) : null;
+      final decoded =
+          response.statusCode == 200 ? jsonDecode(response.body) : null;
       if (decoded is! Map || decoded['success'] != true) {
         throw Exception(
           decoded is Map
@@ -4174,7 +4460,8 @@ class WorkflowDelayCountdownText extends StatefulWidget {
       _WorkflowDelayCountdownTextState();
 }
 
-class _WorkflowDelayCountdownTextState extends State<WorkflowDelayCountdownText> {
+class _WorkflowDelayCountdownTextState
+    extends State<WorkflowDelayCountdownText> {
   Timer? _timer;
   late int _remainingSeconds;
   DateTime? _secondsRemainingAnchorAt;
@@ -4515,15 +4802,14 @@ class _WorkflowManagerApprovalSectionState
       }
 
       final response = await _workflowPost(
-            _workflowRequestUri(endpoint, widget.task),
-            widget.task,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Api-Token': apiToken,
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(seconds: 30));
+        _workflowRequestUri(endpoint, widget.task),
+        widget.task,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Token': apiToken,
+        },
+        body: jsonEncode(payload),
+      ).timeout(const Duration(seconds: 30));
 
       dynamic decoded;
       try {
@@ -4665,7 +4951,8 @@ class _WorkflowManagerApprovalSectionState
               child: SizedBox(
                 height: 48,
                 child: ElevatedButton.icon(
-                  onPressed: _isApproving || _isRejecting ? null : _handleApprove,
+                  onPressed:
+                      _isApproving || _isRejecting ? null : _handleApprove,
                   icon: _isApproving
                       ? SizedBox(
                           width: 16,
@@ -4694,7 +4981,8 @@ class _WorkflowManagerApprovalSectionState
               child: SizedBox(
                 height: 48,
                 child: OutlinedButton.icon(
-                  onPressed: _isApproving || _isRejecting ? null : _handleReject,
+                  onPressed:
+                      _isApproving || _isRejecting ? null : _handleReject,
                   icon: _isRejecting
                       ? SizedBox(
                           width: 16,
@@ -4957,22 +5245,21 @@ class _IndentProofReviewScreenState extends State<_IndentProofReviewScreen> {
     try {
       final credentials = await _workflowCredentials();
       final response = await _workflowPost(
-            _workflowRequestUri(
-              '/API/workflow/item-runs/$_itemRunId/complete',
-              _task,
-            ),
-            _task,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Api-Token': credentials.apiToken,
-            },
-            body: jsonEncode({
-              'user_id': credentials.userId,
-              'api_token': credentials.apiToken,
-              'action_id': approve['id']?.toString() ?? '',
-            }),
-          )
-          .timeout(const Duration(seconds: 30));
+        _workflowRequestUri(
+          '/API/workflow/item-runs/$_itemRunId/complete',
+          _task,
+        ),
+        _task,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Token': credentials.apiToken,
+        },
+        body: jsonEncode({
+          'user_id': credentials.userId,
+          'api_token': credentials.apiToken,
+          'action_id': approve['id']?.toString() ?? '',
+        }),
+      ).timeout(const Duration(seconds: 30));
       final message = _workflowResponseMessageOrThrow(
         response,
         'Site proof approved',
@@ -5031,12 +5318,14 @@ class _IndentProofReviewScreenState extends State<_IndentProofReviewScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final title = (_task['title'] ?? _task['s_title'] ?? 'Review indent site proof')
-        .toString()
-        .trim();
+    final title =
+        (_task['title'] ?? _task['s_title'] ?? 'Review indent site proof')
+            .toString()
+            .trim();
     final project = taskProjectDisplayName(_task) ?? '';
     final reviewAction = _reviewCommentAction;
-    final placeholder = reviewAction?['comment_placeholder']?.toString().trim() ?? '';
+    final placeholder =
+        reviewAction?['comment_placeholder']?.toString().trim() ?? '';
     final approveLabel =
         (_approveAction?['label']?.toString().trim().isNotEmpty == true)
             ? _approveAction!['label'].toString().trim()
@@ -5350,7 +5639,8 @@ class _IndentSiteProofLaunchCardState
   @override
   void initState() {
     super.initState();
-    _remainingLabel = SiteProofPartialDeliveryStore.extractFromTask(widget.task);
+    _remainingLabel =
+        SiteProofPartialDeliveryStore.extractFromTask(widget.task);
     _loadRemaining();
   }
 
@@ -5433,7 +5723,10 @@ class _IndentSiteProofLaunchCardState
         itemRunId: runId,
         indentId: indentId,
       );
-      if (mounted && cached != null && cached.isNotEmpty && _remainingLabel != cached) {
+      if (mounted &&
+          cached != null &&
+          cached.isNotEmpty &&
+          _remainingLabel != cached) {
         setState(() => _remainingLabel = cached);
       }
     }
@@ -5841,7 +6134,8 @@ class _IndentSiteProofScreenState extends State<_IndentSiteProofScreen> {
       return 'Project site location is not configured.';
     }
     if (!_onSite) {
-      if ((_locationError ?? '').trim().isNotEmpty) return _locationError!.trim();
+      if ((_locationError ?? '').trim().isNotEmpty)
+        return _locationError!.trim();
       if (_distanceMeters != null) {
         return 'Go to the project site to unlock these actions. You are about ${_distanceMeters!.round()} m away.';
       }
@@ -5950,20 +6244,21 @@ class _IndentSiteProofScreenState extends State<_IndentSiteProofScreen> {
                     ),
                   if (!MobileLiveTestWorkflow.isTask(_task))
                     _IndentSiteProofGpsBanner(
-                    isChecking: _checkingLocation,
-                    onSite: _onSite,
-                    siteConfigured: _siteConfigured,
-                    error: _locationError,
-                    distanceMeters: _distanceMeters,
-                    radiusMeters: _radiusMeters,
-                    showOpenSettings: _openSettingsHint,
-                    onRecheck: _checkingLocation ? null : _refreshLocation,
-                    onOpenSettings: _openSettingsHint
-                        ? () async {
-                            await LocationService.openRelevantLocationSettings();
-                          }
-                        : null,
-                  ),
+                      isChecking: _checkingLocation,
+                      onSite: _onSite,
+                      siteConfigured: _siteConfigured,
+                      error: _locationError,
+                      distanceMeters: _distanceMeters,
+                      radiusMeters: _radiusMeters,
+                      showOpenSettings: _openSettingsHint,
+                      onRecheck: _checkingLocation ? null : _refreshLocation,
+                      onOpenSettings: _openSettingsHint
+                          ? () async {
+                              await LocationService
+                                  .openRelevantLocationSettings();
+                            }
+                          : null,
+                    ),
                   const SizedBox(height: 16),
                   if (steps.isEmpty)
                     Text(
@@ -5984,7 +6279,8 @@ class _IndentSiteProofScreenState extends State<_IndentSiteProofScreen> {
                           index: index + 1,
                           action: action,
                           preview: _indentPoStepPreview(_task, action),
-                          thumbnailUrl: _indentPoStepThumbnailUrl(_task, action),
+                          thumbnailUrl:
+                              _indentPoStepThumbnailUrl(_task, action),
                           done: _stepDone(action),
                           locked: _stepLocked(action) && !_stepDone(action),
                           onTap: () => _openStep(action),
@@ -6054,8 +6350,7 @@ class _IndentSiteProofGpsBanner extends StatelessWidget {
       final distance = distanceMeters == null
           ? ''
           : ' You are about ${distanceMeters!.round()} m away.';
-      message =
-          'Go to the project site to unlock these actions.$distance';
+      message = 'Go to the project site to unlock these actions.$distance';
     } else {
       message = 'You are on site. Complete the steps in order.';
     }
@@ -6096,9 +6391,7 @@ class _IndentSiteProofGpsBanner extends StatelessWidget {
               ),
             ],
           ),
-          if (!isChecking &&
-              onSite &&
-              distanceMeters != null) ...[
+          if (!isChecking && onSite && distanceMeters != null) ...[
             const SizedBox(height: 8),
             Text(
               'About ${distanceMeters!.round()} m from site · ${radiusMeters}m radius',
@@ -6274,7 +6567,8 @@ class _IndentSiteProofStepTile extends StatelessWidget {
                       width: 42,
                       height: 42,
                       color: accent.withValues(alpha: 0.08),
-                      child: Icon(_indentPoStepIcon(action), size: 18, color: accent),
+                      child: Icon(_indentPoStepIcon(action),
+                          size: 18, color: accent),
                     ),
                   ),
                 ),
@@ -6557,8 +6851,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         _truthyValue(action['blocked'])) {
       return;
     }
-    final key =
-        '${_resolvedWorkflowItemRunId}|${action['id']}|$type';
+    final key = '${_resolvedWorkflowItemRunId}|${action['id']}|$type';
     if (!play.tryClaim(key)) return;
     _autoPlayScheduled = true;
     await Future<void>.delayed(play.openDelay);
@@ -6610,8 +6903,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final taskBlocked =
         isWorkflowDelayGated(task) || !canUpdateWorkflowTask(task);
     final indentPurposeLock = isIndentPurposeCompleteLock(task, action);
-    final completeBlocked = isWorkflowCompleteAction(action) &&
-        !canCompleteWorkflowTask(task);
+    final completeBlocked =
+        isWorkflowCompleteAction(action) && !canCompleteWorkflowTask(task);
     final blocked = (_truthyValue(action['blocked']) && !indentPurposeLock) ||
         taskBlocked ||
         completeBlocked;
@@ -6667,8 +6960,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         (_truthyValue(action['blocked']) && !indentPurposeLock) ||
         action['type']?.toString() == 'delay_timer';
     if (!locked) {
-      if (isWorkflowCompleteAction(action) &&
-          !canCompleteWorkflowTask(task)) {
+      if (isWorkflowCompleteAction(action) && !canCompleteWorkflowTask(task)) {
         _showSnackBar(indentReasonBlockMessage(task), isError: true);
         return false;
       }
@@ -6744,11 +7036,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       );
 
       final response = await _workflowGet(
-            uri,
-            task,
-            headers: {'X-Api-Token': credentials.apiToken},
-          )
-          .timeout(const Duration(seconds: 20));
+        uri,
+        task,
+        headers: {'X-Api-Token': credentials.apiToken},
+      ).timeout(const Duration(seconds: 20));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         print(
@@ -6770,6 +7061,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
       bool? canUpdate;
       if (decoded.containsKey('can_update') ||
+          decoded.containsKey('workflow_can_update') ||
+          decoded.containsKey('workflow_can_approve') ||
           decoded.containsKey('can_update_workflow_task') ||
           decoded.containsKey('can_complete_workflow_task') ||
           decoded.containsKey('indent_reason_blocks_complete') ||
@@ -6777,6 +7070,12 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         final probeTask = Map<String, dynamic>.from(task);
         if (decoded['can_update'] != null) {
           probeTask['can_update'] = decoded['can_update'];
+        }
+        if (decoded['workflow_can_update'] != null) {
+          probeTask['workflow_can_update'] = decoded['workflow_can_update'];
+        }
+        if (decoded['workflow_can_approve'] != null) {
+          probeTask['workflow_can_approve'] = decoded['workflow_can_approve'];
         }
         if (decoded['can_update_workflow_task'] != null) {
           probeTask['can_update_workflow_task'] =
@@ -6900,9 +7199,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         );
       case 'redirect_button':
         return _WorkflowButtonData(
-          defaultLabel: isCreateIndentRedirectAction(action)
-              ? 'Create indent'
-              : 'Open',
+          defaultLabel:
+              isCreateIndentRedirectAction(action) ? 'Create indent' : 'Open',
           icon: isCreateIndentRedirectAction(action)
               ? Icons.request_quote_outlined
               : Icons.open_in_new,
@@ -7039,20 +7337,19 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     try {
       final credentials = await _credentials();
       final response = await _workflowPost(
-            _workflowRequestUri(endpoint, task),
-            task,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Api-Token': credentials.apiToken,
-            },
-            body: jsonEncode({
-              'user_id': credentials.userId,
-              'api_token': credentials.apiToken,
-              ...MobileLiveTestWorkflow.submitPayloadFlags(task),
-              ...payload,
-            }),
-          )
-          .timeout(Duration(seconds: 30));
+        _workflowRequestUri(endpoint, task),
+        task,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Token': credentials.apiToken,
+        },
+        body: jsonEncode({
+          'user_id': credentials.userId,
+          'api_token': credentials.apiToken,
+          ...MobileLiveTestWorkflow.submitPayloadFlags(task),
+          ...payload,
+        }),
+      ).timeout(Duration(seconds: 30));
       print(
         '[WorkflowSubmit] endpoint=$endpoint '
         'payload=$payload '
@@ -7067,8 +7364,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       } catch (_) {
         decoded = null;
       }
-      final taskCompleted =
-          decoded is Map && decoded['task_completed'] == true;
+      final taskCompleted = decoded is Map && decoded['task_completed'] == true;
       _showSnackBar(message);
       if (refreshOnSuccess) {
         unawaited(_finishWorkflowAction(taskCompleted: taskCompleted));
@@ -7183,15 +7479,14 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       }
 
       final response = await _workflowPost(
-            _workflowRequestUri(endpoint, task),
-            task,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Api-Token': credentials.apiToken,
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(Duration(seconds: 30));
+        _workflowRequestUri(endpoint, task),
+        task,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Token': credentials.apiToken,
+        },
+        body: jsonEncode(payload),
+      ).timeout(Duration(seconds: 30));
       print(
         '[WorkflowTextList] endpoint=$endpoint '
         'payload=$payload '
@@ -7235,8 +7530,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     return directItems.map((item) {
       if (_followupItemFiles(item).isNotEmpty) return item;
       final itemId = _followupItemId(item);
-      final label = (_firstString(item, ['label', 'name', 'title']) ?? '')
-          .toLowerCase();
+      final label =
+          (_firstString(item, ['label', 'name', 'title']) ?? '').toLowerCase();
       for (final prior in priorItems) {
         final priorId = _followupItemId(prior);
         final priorLabel =
@@ -7491,8 +7786,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         'api_token': credentials.apiToken,
         'action_id': action['id']?.toString() ?? '',
         'materials': materials,
-        'difference_cost':
-            double.tryParse(differenceCost?.trim() ?? '') ?? 0,
+        'difference_cost': double.tryParse(differenceCost?.trim() ?? '') ?? 0,
         ...MobileLiveTestWorkflow.submitPayloadFlags(task),
       };
       if (fromProjectId.trim().isNotEmpty) {
@@ -7509,15 +7803,14 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       }
 
       final response = await _workflowPost(
-            _workflowRequestUri(submitEndpoint, task),
-            task,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Api-Token': credentials.apiToken,
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(Duration(seconds: 30));
+        _workflowRequestUri(submitEndpoint, task),
+        task,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Token': credentials.apiToken,
+        },
+        body: jsonEncode(payload),
+      ).timeout(Duration(seconds: 30));
       print(
         '[KypMaterialShift] endpoint=$submitEndpoint '
         'payload=$payload '
@@ -7629,8 +7922,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 initialFinalList: initialFinalList,
                 draftFromProjectId:
                     action['from_project_id']?.toString().trim(),
-                skipProjectGates:
-                    MobileLiveTestWorkflow.skipProjectGates(task),
+                skipProjectGates: MobileLiveTestWorkflow.skipProjectGates(task),
                 onSubmit: _submitKypMaterialShift,
               ),
       ),
@@ -7702,17 +7994,16 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
       if (!hasFiles) {
         final response = await _workflowPost(
-              uri,
-              task,
-              headers: {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'user_id': credentials.userId,
-                'api_token': credentials.apiToken,
-                'action_id': action['id']?.toString() ?? '',
-                'responses': responsePayload,
-              }),
-            )
-            .timeout(Duration(seconds: 30));
+          uri,
+          task,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'user_id': credentials.userId,
+            'api_token': credentials.apiToken,
+            'action_id': action['id']?.toString() ?? '',
+            'responses': responsePayload,
+          }),
+        ).timeout(Duration(seconds: 30));
         final message = _successMessageOrThrow(
           response,
           'Checklist response submitted',
@@ -7747,7 +8038,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
           for (final r in responses)
             if (r.file != null)
               OfflineFileSource(r.file!.path,
-                  field: 'ucl_file_' + r.itemId.toString(), filename: r.file!.name),
+                  field: 'ucl_file_' + r.itemId.toString(),
+                  filename: r.file!.name),
         ],
         title: 'Checklist follow-up files',
       );
@@ -7778,10 +8070,11 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     if (_truthyValue(uploadAction['blocked'])) {
       await _showWorkflowUploadAlert(
         context,
-        message: uploadAction['blocked_message']?.toString().trim().isNotEmpty ==
-                true
-            ? uploadAction['blocked_message'].toString().trim()
-            : 'Upload not available',
+        message:
+            uploadAction['blocked_message']?.toString().trim().isNotEmpty ==
+                    true
+                ? uploadAction['blocked_message'].toString().trim()
+                : 'Upload not available',
       );
       return;
     }
@@ -7826,7 +8119,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       return;
     }
     final commentController = TextEditingController();
-    final uploadSources = _resolveWorkflowUploadSources(uploadAction, task: task);
+    final uploadSources =
+        _resolveWorkflowUploadSources(uploadAction, task: task);
     final allowedFormats = uploadSources.allAllowedFormats.isNotEmpty
         ? uploadSources.allAllowedFormats
         : _stringList(uploadAction['allowed_formats']);
@@ -7870,8 +8164,9 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       itemRunId: _resolvedWorkflowItemRunId,
       requireNearSite: requireNearSite,
       nearSiteRadiusMeters: nearSiteRadiusMeters,
-      siteLocationRaw: _slotActionValue('site_location', source: uploadAction) ??
-          uploadAction['site_location'],
+      siteLocationRaw:
+          _slotActionValue('site_location', source: uploadAction) ??
+              uploadAction['site_location'],
       siteLocationAvailableRaw: siteLocationAvailableRaw,
       siteLocationAvailable: siteLocationAvailable,
       parsedSiteLocation: siteLocation,
@@ -7884,8 +8179,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     bool isSubmitting = false;
     bool refreshAfterClose = false;
     bool taskFinishedAfterClose = false;
-    bool isCheckingLocation =
-        needsGps && !MobileLiveTestWorkflow.isTask(task);
+    bool isCheckingLocation = needsGps && !MobileLiveTestWorkflow.isTask(task);
     String? nearSiteError;
     bool openSettingsHint = false;
     double? distanceMeters;
@@ -8012,8 +8306,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 applyNearSiteResult(result);
               });
               if (!result.ok) {
-                final message =
-                    result.error ?? 'Your device location is required to upload near the site.';
+                final message = result.error ??
+                    'Your device location is required to upload near the site.';
                 final dialogResult = await showLocationRequiredDialog(context);
                 if (dialogResult == LocationRequiredDialogResult.recheck &&
                     sheetContext.mounted) {
@@ -8050,9 +8344,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
               final room = !allowMultiple
                   ? 1
-                  : (maxFiles == null
-                      ? null
-                      : maxFiles - selectedFiles.length);
+                  : (maxFiles == null ? null : maxFiles - selectedFiles.length);
               if (room != null && room <= 0) {
                 await _showWorkflowUploadAlert(
                   context,
@@ -8222,7 +8514,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                     applyNearSiteResult(nearSiteResult);
                   });
                   if (!nearSiteResult.ok) {
-                    final dialogResult = await showLocationRequiredDialog(context);
+                    final dialogResult =
+                        await showLocationRequiredDialog(context);
                     if (dialogResult == LocationRequiredDialogResult.recheck &&
                         sheetContext.mounted) {
                       nearSiteResult = await checkNearSite();
@@ -8244,7 +8537,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 final request = http.MultipartRequest(
                   'POST',
                   Uri.parse(
-                    _workflowRequestUri('/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload', task).toString(),
+                    _workflowRequestUri(
+                            '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload',
+                            task)
+                        .toString(),
                   ),
                 );
                 request.fields['user_id'] = credentials.userId;
@@ -8265,7 +8561,9 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 )) {
                   request.fields['live_image_only'] = 'true';
                   request.fields['captured_at'] = selectedFiles
-                      .map((file) => file.capturedAt == null ? null : CaptureTime.toOffsetIso(file.capturedAt!))
+                      .map((file) => file.capturedAt == null
+                          ? null
+                          : CaptureTime.toOffsetIso(file.capturedAt!))
                       .whereType<String>()
                       .join(',');
                 }
@@ -8285,7 +8583,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                   task,
                   sources: [
                     for (final file in selectedFiles)
-                      OfflineFileSource(file.path, field: 'files', filename: file.name),
+                      OfflineFileSource(file.path,
+                          field: 'files', filename: file.name),
                   ],
                   title: 'Task upload',
                 );
@@ -8312,8 +8611,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 closeSheet = true;
                 _popWorkflowSheet(navigator);
               } catch (e) {
-                final errorMessage =
-                    userFacingError(e);
+                final errorMessage = userFacingError(e);
                 if (errorMessage.isNotEmpty) {
                   await _showWorkflowUploadAlert(
                     context,
@@ -8349,111 +8647,113 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 await submit();
               },
               child: _BottomSheetFrame(
-              title: _label('Upload'),
-              icon: Icons.upload_file,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _ActionMetaText(
-                    label: 'Allowed formats',
-                    value: cameraOnly
-                        ? 'Live camera image only'
-                        : allowedFormats.isEmpty
-                            ? 'Any file'
-                            : allowedFormats.join(', '),
-                  ),
-                  _ActionMetaText(
-                    label: 'Files',
-                    value: allowFileUpload
-                        ? 'Minimum ${minFiles == 0 ? 'optional' : minFiles}, maximum ${maxFiles?.toString() ?? (allowMultiple ? 'multiple' : '1')}'
-                        : 'Comment only (no files)',
-                  ),
-                  if (existingFiles.isNotEmpty) ...[
-                    SizedBox(height: 12),
-                    _ResponseSectionHeader(
-                      icon: Icons.attach_file_rounded,
-                      label: existingFiles.length == 1
-                          ? 'Uploaded file'
-                          : 'Uploaded files',
+                title: _label('Upload'),
+                icon: Icons.upload_file,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _ActionMetaText(
+                      label: 'Allowed formats',
+                      value: cameraOnly
+                          ? 'Live camera image only'
+                          : allowedFormats.isEmpty
+                              ? 'Any file'
+                              : allowedFormats.join(', '),
                     ),
-                    SizedBox(height: 8),
-                    ...existingFiles.map(
-                      (file) => _ResponseFileTile(
-                        file: file,
-                        relatedFiles: existingFiles,
+                    _ActionMetaText(
+                      label: 'Files',
+                      value: allowFileUpload
+                          ? 'Minimum ${minFiles == 0 ? 'optional' : minFiles}, maximum ${maxFiles?.toString() ?? (allowMultiple ? 'multiple' : '1')}'
+                          : 'Comment only (no files)',
+                    ),
+                    if (existingFiles.isNotEmpty) ...[
+                      SizedBox(height: 12),
+                      _ResponseSectionHeader(
+                        icon: Icons.attach_file_rounded,
+                        label: existingFiles.length == 1
+                            ? 'Uploaded file'
+                            : 'Uploaded files',
                       ),
+                      SizedBox(height: 8),
+                      ...existingFiles.map(
+                        (file) => _ResponseFileTile(
+                          file: file,
+                          relatedFiles: existingFiles,
+                        ),
+                      ),
+                    ],
+                    if (needsGps && !MobileLiveTestWorkflow.isTask(task)) ...[
+                      SizedBox(height: 12),
+                      _NearSiteStatusBanner(
+                        isChecking: isCheckingLocation,
+                        error: nearSiteError,
+                        distanceMeters: distanceMeters,
+                        radiusMeters: nearSiteRadiusMeters,
+                        siteLatitude: siteLocation?.latitude,
+                        siteLongitude: siteLocation?.longitude,
+                        showOpenSettings: openSettingsHint,
+                        onRecheck: isSubmitting ? null : refreshLocation,
+                        onOpenSettings: openSettingsHint
+                            ? () async {
+                                await LocationService
+                                    .openRelevantLocationSettings();
+                              }
+                            : null,
+                      ),
+                    ],
+                    if (allowFileUpload && uploadSources.hasAnySource) ...[
+                      SizedBox(height: 12),
+                      _WorkflowUploadSourceButtons(
+                        sources: uploadSources,
+                        onPickGallery: canInteract ? pickGallery : null,
+                        onPickCamera: canInteract ? pickCamera : null,
+                        onPickDocument: canInteract ? pickDocument : null,
+                        onPickVideo: canInteract ? pickVideo : null,
+                      ),
+                    ] else if (allowFileUpload) ...[
+                      SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: canInteract ? pickFiles : null,
+                        icon: Icon(Icons.attach_file_rounded),
+                        label: Text('Attach file'),
+                      ),
+                    ],
+                    if (selectedFiles.isNotEmpty) ...[
+                      SizedBox(height: 12),
+                      _SelectedUploadFilesPreview(
+                        files: selectedFiles,
+                        onRemove: isSubmitting
+                            ? null
+                            : (index) {
+                                setSheetState(() {
+                                  if (index >= 0 &&
+                                      index < selectedFiles.length) {
+                                    selectedFiles =
+                                        List<_SelectedUploadFile>.from(
+                                            selectedFiles)
+                                          ..removeAt(index);
+                                  }
+                                });
+                              },
+                      ),
+                    ],
+                    if (allowComment) ...[
+                      SizedBox(height: 14),
+                      _SheetTextField(
+                        controller: commentController,
+                        label: requireComment ? 'Comment *' : 'Comment',
+                        maxLines: 3,
+                      ),
+                    ],
+                    SizedBox(height: 20),
+                    _SheetSubmitButton(
+                      label: 'Submit upload',
+                      isSubmitting: isSubmitting,
+                      onPressed: canInteract ? submit : null,
                     ),
                   ],
-                  if (needsGps && !MobileLiveTestWorkflow.isTask(task)) ...[
-                    SizedBox(height: 12),
-                    _NearSiteStatusBanner(
-                      isChecking: isCheckingLocation,
-                      error: nearSiteError,
-                      distanceMeters: distanceMeters,
-                      radiusMeters: nearSiteRadiusMeters,
-                      siteLatitude: siteLocation?.latitude,
-                      siteLongitude: siteLocation?.longitude,
-                      showOpenSettings: openSettingsHint,
-                      onRecheck: isSubmitting ? null : refreshLocation,
-                      onOpenSettings: openSettingsHint
-                          ? () async {
-                              await LocationService.openRelevantLocationSettings();
-                            }
-                          : null,
-                    ),
-                  ],
-                  if (allowFileUpload && uploadSources.hasAnySource) ...[
-                    SizedBox(height: 12),
-                    _WorkflowUploadSourceButtons(
-                      sources: uploadSources,
-                      onPickGallery: canInteract ? pickGallery : null,
-                      onPickCamera: canInteract ? pickCamera : null,
-                      onPickDocument: canInteract ? pickDocument : null,
-                      onPickVideo: canInteract ? pickVideo : null,
-                    ),
-                  ] else if (allowFileUpload) ...[
-                    SizedBox(height: 12),
-                    OutlinedButton.icon(
-                      onPressed: canInteract ? pickFiles : null,
-                      icon: Icon(Icons.attach_file_rounded),
-                      label: Text('Attach file'),
-                    ),
-                  ],
-                  if (selectedFiles.isNotEmpty) ...[
-                    SizedBox(height: 12),
-                    _SelectedUploadFilesPreview(
-                      files: selectedFiles,
-                      onRemove: isSubmitting
-                          ? null
-                          : (index) {
-                              setSheetState(() {
-                                if (index >= 0 && index < selectedFiles.length) {
-                                  selectedFiles =
-                                      List<_SelectedUploadFile>.from(
-                                          selectedFiles)
-                                        ..removeAt(index);
-                                }
-                              });
-                            },
-                    ),
-                  ],
-                  if (allowComment) ...[
-                    SizedBox(height: 14),
-                    _SheetTextField(
-                      controller: commentController,
-                      label: requireComment ? 'Comment *' : 'Comment',
-                      maxLines: 3,
-                    ),
-                  ],
-                  SizedBox(height: 20),
-                  _SheetSubmitButton(
-                    label: 'Submit upload',
-                    isSubmitting: isSubmitting,
-                    onPressed: canInteract ? submit : null,
-                  ),
-                ],
+                ),
               ),
-            ),
             );
           },
         );
@@ -8476,7 +8776,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final canUpdate = fresh.canUpdate ?? _canUpdateTask;
     final initialResponse =
         _configMap(_actionResponsePayloadFor(uploadAction)) ?? {};
-    var progressSnapshot = _uploadProgressSnapshot(uploadAction, initialResponse);
+    var progressSnapshot =
+        _uploadProgressSnapshot(uploadAction, initialResponse);
     var currentPercent = progressSnapshot.currentPercent;
     var progressEntries = progressSnapshot.progressEntries;
     var minNextPercent = progressSnapshot.minNextPercent;
@@ -8506,7 +8807,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         ensureSaveDocumentVisible();
       }
     });
-    final uploadSources = _resolveWorkflowUploadSources(uploadAction, task: task);
+    final uploadSources =
+        _resolveWorkflowUploadSources(uploadAction, task: task);
     final cameraOnly = uploadSources.cameraOnly;
     final allowComment = uploadAction['allow_comment'] == true;
     final requireComment = uploadAction['require_comment'] == true;
@@ -8550,8 +8852,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     int? confirmDeleteIndex;
     bool refreshAfterClose = false;
     bool taskFinishedAfterClose = false;
-    bool isCheckingLocation =
-        needsGps && !MobileLiveTestWorkflow.isTask(task);
+    bool isCheckingLocation = needsGps && !MobileLiveTestWorkflow.isTask(task);
     String? nearSiteError;
     bool openSettingsHint = false;
     String? percentError;
@@ -8705,7 +9006,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       });
     }
 
-    Future<void> pickGallery(void Function(void Function()) setSheetState) async {
+    Future<void> pickGallery(
+        void Function(void Function()) setSheetState) async {
       try {
         await ensureGpsForPick(setSheetState);
       } catch (_) {
@@ -8714,9 +9016,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
       final picked = await _pickWorkflowGalleryFile(
         allowedFormats: uploadSources.imageFormats,
-        videoFormats: uploadSources.allowVideo
-            ? uploadSources.videoFormats
-            : const [],
+        videoFormats:
+            uploadSources.allowVideo ? uploadSources.videoFormats : const [],
         maxVideoSizeMb: _intValue(uploadAction['max_video_size_mb']) ?? 50,
         context: context,
       );
@@ -8729,7 +9030,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       scrollSheetToActions();
     }
 
-    Future<void> pickCamera(void Function(void Function()) setSheetState) async {
+    Future<void> pickCamera(
+        void Function(void Function()) setSheetState) async {
       try {
         await ensureGpsForPick(setSheetState);
       } catch (_) {
@@ -8746,7 +9048,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       scrollSheetToActions();
     }
 
-    Future<void> pickDocument(void Function(void Function()) setSheetState) async {
+    Future<void> pickDocument(
+        void Function(void Function()) setSheetState) async {
       try {
         await ensureGpsForPick(setSheetState);
       } catch (_) {
@@ -8774,8 +9077,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
       final maxVideoDuration =
           _intValue(uploadAction['max_video_duration_seconds']) ?? 60;
-      final maxVideoSizeMb =
-          _intValue(uploadAction['max_video_size_mb']) ?? 50;
+      final maxVideoSizeMb = _intValue(uploadAction['max_video_size_mb']) ?? 50;
       final picked = await _chooseWorkflowVideoFile(
         context: context,
         videoFormats: uploadSources.videoFormats,
@@ -8899,7 +9201,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 final request = http.MultipartRequest(
                   'POST',
                   Uri.parse(
-                    _workflowRequestUri('/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload', task).toString(),
+                    _workflowRequestUri(
+                            '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload',
+                            task)
+                        .toString(),
                   ),
                 );
                 request.fields['user_id'] = credentials.userId;
@@ -8936,8 +9241,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 });
               } catch (e) {
                 if (!mounted) return;
-                final errorMessage =
-                    userFacingError(e);
+                final errorMessage = userFacingError(e);
                 setSheetState(() {
                   formError = errorMessage;
                 });
@@ -8988,7 +9292,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
               var closeSheet = false;
               try {
-                if (!_isAllowedWorkflowUploadFile(pendingFile!, uploadSources)) {
+                if (!_isAllowedWorkflowUploadFile(
+                    pendingFile!, uploadSources)) {
                   throw Exception(
                     'File type not allowed. Allowed: ${_allowedFormatsMessage(uploadSources)}',
                   );
@@ -9017,7 +9322,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 final request = http.MultipartRequest(
                   'POST',
                   Uri.parse(
-                    _workflowRequestUri('/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload', task).toString(),
+                    _workflowRequestUri(
+                            '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload',
+                            task)
+                        .toString(),
                   ),
                 );
                 request.fields['user_id'] = credentials.userId;
@@ -9098,8 +9406,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 _popWorkflowSheet(navigator);
               } catch (e) {
                 if (!mounted) return;
-                final errorMessage =
-                    userFacingError(e);
+                final errorMessage = userFacingError(e);
                 setSheetState(() {
                   formError = errorMessage;
                 });
@@ -9165,7 +9472,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 final request = http.MultipartRequest(
                   'POST',
                   Uri.parse(
-                    _workflowRequestUri('/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload', task).toString(),
+                    _workflowRequestUri(
+                            '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/upload',
+                            task)
+                        .toString(),
                   ),
                 );
                 request.fields['user_id'] = credentials.userId;
@@ -9177,13 +9487,15 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                   request.fields['upload_comment'] =
                       commentController.text.trim();
                 }
-                if (needsGps && deviceLatitude != null && deviceLongitude != null) {
+                if (needsGps &&
+                    deviceLatitude != null &&
+                    deviceLongitude != null) {
                   request.fields['latitude'] = deviceLatitude!.toString();
                   request.fields['longitude'] = deviceLongitude!.toString();
                 }
 
-                final streamedResponse =
-                    await _workflowSend(request, task).timeout(const Duration(seconds: 60));
+                final streamedResponse = await _workflowSend(request, task)
+                    .timeout(const Duration(seconds: 60));
                 final response =
                     await http.Response.fromStream(streamedResponse);
                 final message = _successMessageOrThrow(
@@ -9198,8 +9510,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 _popWorkflowSheet(navigator);
               } catch (e) {
                 if (!mounted) return;
-                final errorMessage =
-                    userFacingError(e);
+                final errorMessage = userFacingError(e);
                 setSheetState(() {
                   formError = errorMessage;
                 });
@@ -9300,13 +9611,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                       children: [
                         Expanded(
                           child: OutlinedButton(
-                            onPressed:
-                                isDeleting ? null : cancelDeleteDocument,
+                            onPressed: isDeleting ? null : cancelDeleteDocument,
                             style: OutlinedButton.styleFrom(
-                              padding:
-                                  const EdgeInsets.symmetric(vertical: 14),
-                              foregroundColor:
-                                  AppTheme.getTextPrimary(context),
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              foregroundColor: AppTheme.getTextPrimary(context),
                               side: BorderSide(color: AppTheme.border),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(14),
@@ -9326,8 +9634,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                             style: ElevatedButton.styleFrom(
                               backgroundColor: const Color(0xFFDC2626),
                               foregroundColor: Colors.white,
-                              padding:
-                                  const EdgeInsets.symmetric(vertical: 14),
+                              padding: const EdgeInsets.symmetric(vertical: 14),
                               elevation: 0,
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(14),
@@ -9384,169 +9691,169 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 }
               },
               child: _BottomSheetFrame(
-              title: _label(submitLabel),
-              icon: Icons.upload_file,
-              scrollController: sheetScrollController,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (showOverallProgress) ...[
-                    _WorkflowUploadProgressBar(percent: currentPercent),
-                    SizedBox(height: 16),
-                  ],
-                  if (needsGps && !MobileLiveTestWorkflow.isTask(task)) ...[
-                    _NearSiteStatusBanner(
-                      isChecking: isCheckingLocation,
-                      error: nearSiteError,
-                      distanceMeters: distanceMeters,
-                      radiusMeters: nearSiteRadiusMeters,
-                      siteLatitude: siteLocation?.latitude,
-                      siteLongitude: siteLocation?.longitude,
-                      showOpenSettings: openSettingsHint == true,
-                      onRecheck: isBusy ? null : refreshLocation,
-                      onOpenSettings: openSettingsHint == true
-                          ? () async {
-                              await LocationService.openRelevantLocationSettings();
-                            }
-                          : null,
-                    ),
-                    SizedBox(height: 16),
-                  ],
-                  if (formError != null && formError!.trim().isNotEmpty) ...[
-                    _SlotServerErrorBanner(message: formError!),
-                    SizedBox(height: 12),
-                  ],
-                  // Keep attach/submit above history so the submit button stays
-                  // reachable without scrolling past existing uploads.
-                  if (canAddDocument) ...[
-                    Text(
-                      'Choose how you want to upload',
-                      style: TextStyle(
-                        color: AppTheme.getTextPrimary(context),
-                        fontSize: 14,
-                        fontWeight: FontWeight.w900,
+                title: _label(submitLabel),
+                icon: Icons.upload_file,
+                scrollController: sheetScrollController,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (showOverallProgress) ...[
+                      _WorkflowUploadProgressBar(percent: currentPercent),
+                      SizedBox(height: 16),
+                    ],
+                    if (needsGps && !MobileLiveTestWorkflow.isTask(task)) ...[
+                      _NearSiteStatusBanner(
+                        isChecking: isCheckingLocation,
+                        error: nearSiteError,
+                        distanceMeters: distanceMeters,
+                        radiusMeters: nearSiteRadiusMeters,
+                        siteLatitude: siteLocation?.latitude,
+                        siteLongitude: siteLocation?.longitude,
+                        showOpenSettings: openSettingsHint == true,
+                        onRecheck: isBusy ? null : refreshLocation,
+                        onOpenSettings: openSettingsHint == true
+                            ? () async {
+                                await LocationService
+                                    .openRelevantLocationSettings();
+                              }
+                            : null,
                       ),
-                    ),
-                    SizedBox(height: 8),
-                    if (uploadSources.hasAnySource)
-                      _WorkflowUploadSourceButtons(
-                        sources: uploadSources,
-                        onPickGallery: isBusy
-                            ? null
-                            : () => pickGallery(setSheetState),
-                        onPickCamera: isBusy
-                            ? null
-                            : () => pickCamera(setSheetState),
-                        onPickDocument: isBusy
-                            ? null
-                            : () => pickDocument(setSheetState),
-                        onPickVideo: isBusy
-                            ? null
-                            : () => pickVideo(setSheetState),
-                      )
-                    else
-                      OutlinedButton.icon(
-                        onPressed: null,
-                        icon: Icon(Icons.attach_file_rounded),
-                        label: Text('No upload sources configured'),
-                      ),
-                    if (pendingFile != null) ...[
+                      SizedBox(height: 16),
+                    ],
+                    if (formError != null && formError!.trim().isNotEmpty) ...[
+                      _SlotServerErrorBanner(message: formError!),
                       SizedBox(height: 12),
-                      _SelectedUploadPreview(
-                        file: pendingFile!,
-                        onRemove: isBusy
-                            ? null
-                            : () {
-                                setSheetState(() {
-                                  pendingFile = null;
-                                  percentController.clear();
-                                  percentError = null;
-                                  formError = null;
-                                });
-                              },
-                      ),
-                      SizedBox(height: 10),
-                      TextField(
-                        controller: percentController,
-                        focusNode: percentFocusNode,
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                        onTap: ensureSaveDocumentVisible,
-                        onChanged: (_) {
-                          if (percentError != null) {
-                            setSheetState(() {
-                              percentError = null;
-                              formError = null;
-                            });
-                          }
-                        },
-                        style: TextStyle(color: AppTheme.getTextPrimary(context)),
-                        decoration: _sheetInputDecoration(
-                          context,
-                          'Complete % ($minNextPercent–100)',
-                        ).copyWith(errorText: percentError),
-                      ),
-                      SizedBox(height: 12),
-                      KeyedSubtree(
-                        key: saveDocumentKey,
-                        child: _SheetSubmitButton(
-                          label: isSaving ? 'Saving...' : 'Save document',
-                          isSubmitting: isSaving,
-                          onPressed: isBusy ? null : saveDocument,
+                    ],
+                    // Keep attach/submit above history so the submit button stays
+                    // reachable without scrolling past existing uploads.
+                    if (canAddDocument) ...[
+                      Text(
+                        'Choose how you want to upload',
+                        style: TextStyle(
+                          color: AppTheme.getTextPrimary(context),
+                          fontSize: 14,
+                          fontWeight: FontWeight.w900,
                         ),
+                      ),
+                      SizedBox(height: 8),
+                      if (uploadSources.hasAnySource)
+                        _WorkflowUploadSourceButtons(
+                          sources: uploadSources,
+                          onPickGallery:
+                              isBusy ? null : () => pickGallery(setSheetState),
+                          onPickCamera:
+                              isBusy ? null : () => pickCamera(setSheetState),
+                          onPickDocument:
+                              isBusy ? null : () => pickDocument(setSheetState),
+                          onPickVideo:
+                              isBusy ? null : () => pickVideo(setSheetState),
+                        )
+                      else
+                        OutlinedButton.icon(
+                          onPressed: null,
+                          icon: Icon(Icons.attach_file_rounded),
+                          label: Text('No upload sources configured'),
+                        ),
+                      if (pendingFile != null) ...[
+                        SizedBox(height: 12),
+                        _SelectedUploadPreview(
+                          file: pendingFile!,
+                          onRemove: isBusy
+                              ? null
+                              : () {
+                                  setSheetState(() {
+                                    pendingFile = null;
+                                    percentController.clear();
+                                    percentError = null;
+                                    formError = null;
+                                  });
+                                },
+                        ),
+                        SizedBox(height: 10),
+                        TextField(
+                          controller: percentController,
+                          focusNode: percentFocusNode,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly
+                          ],
+                          onTap: ensureSaveDocumentVisible,
+                          onChanged: (_) {
+                            if (percentError != null) {
+                              setSheetState(() {
+                                percentError = null;
+                                formError = null;
+                              });
+                            }
+                          },
+                          style: TextStyle(
+                              color: AppTheme.getTextPrimary(context)),
+                          decoration: _sheetInputDecoration(
+                            context,
+                            'Complete % ($minNextPercent–100)',
+                          ).copyWith(errorText: percentError),
+                        ),
+                        SizedBox(height: 12),
+                        KeyedSubtree(
+                          key: saveDocumentKey,
+                          child: _SheetSubmitButton(
+                            label: isSaving ? 'Saving...' : 'Save document',
+                            isSubmitting: isSaving,
+                            onPressed: isBusy ? null : saveDocument,
+                          ),
+                        ),
+                      ],
+                      if (progressEntries.isNotEmpty) SizedBox(height: 18),
+                    ] else if (canUpdate && currentPercent >= 100) ...[
+                      SizedBox(height: 4),
+                      Container(
+                        width: double.infinity,
+                        padding: EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF14532D),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: Color(0xFF10B981).withValues(alpha: 0.25),
+                          ),
+                        ),
+                        child: Text(
+                          '100% reached — use the button below to finish.',
+                          style: TextStyle(
+                            color: const Color(0xFF6EE7B7),
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      if (progressEntries.isNotEmpty) SizedBox(height: 18),
+                    ],
+                    if (progressEntries.isNotEmpty) ...[
+                      _WorkflowUploadProgressHistory(
+                        entries: progressEntries,
+                        canDelete: canUpdate && !isBusy,
+                        deletingIndex: isDeleting ? deletingIndex : null,
+                        onDelete: canUpdate ? requestDeleteDocument : null,
                       ),
                     ],
-                    if (progressEntries.isNotEmpty) SizedBox(height: 18),
-                  ] else if (canUpdate && currentPercent >= 100) ...[
-                    SizedBox(height: 4),
-                    Container(
-                      width: double.infinity,
-                      padding: EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF14532D),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: Color(0xFF10B981).withValues(alpha: 0.25),
-                        ),
+                    if (showCommentOnFinalize && canUpdate) ...[
+                      SizedBox(height: 14),
+                      _SheetTextField(
+                        controller: commentController,
+                        label: requireComment ? 'Comment *' : 'Comment',
+                        maxLines: 3,
                       ),
-                      child: Text(
-                        '100% reached — use the button below to finish.',
-                        style: TextStyle(
-                          color: const Color(0xFF6EE7B7),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                        ),
+                    ],
+                    if (canFinalize) ...[
+                      SizedBox(height: 20),
+                      _SheetSubmitButton(
+                        label: submitLabel,
+                        isSubmitting: isFinalizing,
+                        onPressed: finalizeUpload,
                       ),
-                    ),
-                    if (progressEntries.isNotEmpty) SizedBox(height: 18),
+                    ],
                   ],
-                  if (progressEntries.isNotEmpty) ...[
-                    _WorkflowUploadProgressHistory(
-                      entries: progressEntries,
-                      canDelete: canUpdate && !isBusy,
-                      deletingIndex: isDeleting ? deletingIndex : null,
-                      onDelete: canUpdate ? requestDeleteDocument : null,
-                    ),
-                  ],
-                  if (showCommentOnFinalize && canUpdate) ...[
-                    SizedBox(height: 14),
-                    _SheetTextField(
-                      controller: commentController,
-                      label: requireComment ? 'Comment *' : 'Comment',
-                      maxLines: 3,
-                    ),
-                  ],
-                  if (canFinalize) ...[
-                    SizedBox(height: 20),
-                    _SheetSubmitButton(
-                      label: submitLabel,
-                      isSubmitting: isFinalizing,
-                      onPressed: finalizeUpload,
-                    ),
-                  ],
-                ],
+                ),
               ),
-            ),
             );
           },
         );
@@ -9620,8 +9927,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final requireComment = action['require_comment'] == true;
     final yesLabel =
         toSentenceCaseLabel(action['yes_label']?.toString() ?? 'Yes');
-    final noLabel =
-        toSentenceCaseLabel(action['no_label']?.toString() ?? 'No');
+    final noLabel = toSentenceCaseLabel(action['no_label']?.toString() ?? 'No');
     bool isSubmitting = false;
 
     await showModalBottomSheet<void>(
@@ -9665,42 +9971,43 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 await submit('yes');
               },
               child: _BottomSheetFrame(
-              title: _label('Yes / no'),
-              icon: Icons.rule,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (allowComment)
-                    _SheetTextField(
-                      controller: commentController,
-                      label: requireComment ? 'Comment *' : 'Comment',
-                      maxLines: 3,
-                    ),
-                  if (allowComment) SizedBox(height: 20),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton(
-                          onPressed: isSubmitting ? null : () => submit('yes'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Color(0xFF10B981),
-                            foregroundColor: Colors.white,
+                title: _label('Yes / no'),
+                icon: Icons.rule,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (allowComment)
+                      _SheetTextField(
+                        controller: commentController,
+                        label: requireComment ? 'Comment *' : 'Comment',
+                        maxLines: 3,
+                      ),
+                    if (allowComment) SizedBox(height: 20),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed:
+                                isSubmitting ? null : () => submit('yes'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Color(0xFF10B981),
+                              foregroundColor: Colors.white,
+                            ),
+                            child: Text(yesLabel),
                           ),
-                          child: Text(yesLabel),
                         ),
-                      ),
-                      SizedBox(width: 12),
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: isSubmitting ? null : () => submit('no'),
-                          child: Text(noLabel),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: isSubmitting ? null : () => submit('no'),
+                            child: Text(noLabel),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                ],
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ),
             );
           },
         );
@@ -9764,7 +10071,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 if (!MobileLiveTestAutoPlay.instance.running) return;
                 for (final item in items) {
                   final id = _itemId(item);
-                  final fieldType = item['field_type']?.toString() ?? 'checkbox';
+                  final fieldType =
+                      item['field_type']?.toString() ?? 'checkbox';
                   responses[id] = fieldType == 'checkbox' ? true : 'OK';
                 }
                 setSheetState(() {});
@@ -9773,37 +10081,37 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 await submit();
               },
               child: _BottomSheetFrame(
-              title: _label('Checklist'),
-              icon: Icons.checklist,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (items.isEmpty)
-                    Text(
-                      'No checklist items available.',
-                      style:
-                          TextStyle(color: AppTheme.getTextSecondary(context)),
+                title: _label('Checklist'),
+                icon: Icons.checklist,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (items.isEmpty)
+                      Text(
+                        'No checklist items available.',
+                        style: TextStyle(
+                            color: AppTheme.getTextSecondary(context)),
+                      ),
+                    ...items.map(
+                      (item) => _ChecklistItemField(
+                        item: item,
+                        value: responses[_itemId(item)],
+                        onChanged: (value) {
+                          setSheetState(() {
+                            responses[_itemId(item)] = value;
+                          });
+                        },
+                      ),
                     ),
-                  ...items.map(
-                    (item) => _ChecklistItemField(
-                      item: item,
-                      value: responses[_itemId(item)],
-                      onChanged: (value) {
-                        setSheetState(() {
-                          responses[_itemId(item)] = value;
-                        });
-                      },
+                    SizedBox(height: 20),
+                    _SheetSubmitButton(
+                      label: 'Submit checklist',
+                      isSubmitting: isSubmitting,
+                      onPressed: items.isEmpty ? null : submit,
                     ),
-                  ),
-                  SizedBox(height: 20),
-                  _SheetSubmitButton(
-                    label: 'Submit checklist',
-                    isSubmitting: isSubmitting,
-                    onPressed: items.isEmpty ? null : submit,
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
             );
           },
         );
@@ -9885,7 +10193,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         final request = http.MultipartRequest(
           'POST',
           Uri.parse(
-            _workflowRequestUri('/API/workflow/item-runs/$_resolvedWorkflowItemRunId/user-checklist', task).toString(),
+            _workflowRequestUri(
+                    '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/user-checklist',
+                    task)
+                .toString(),
           ),
         );
         request.fields['user_id'] = credentials.userId;
@@ -9945,7 +10256,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                   row.file!.path.isNotEmpty &&
                   _isAllowedWorkflowUploadFile(row.file!, uploadSources))
                 OfflineFileSource(row.file!.path,
-                    field: 'ucl_file_' + row.id.toString(), filename: row.file!.name),
+                    field: 'ucl_file_' + row.id.toString(),
+                    filename: row.file!.name),
               if (allowVideo &&
                   row.videoFile != null &&
                   row.videoFile!.path.isNotEmpty &&
@@ -9958,7 +10270,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                   row.docFile!.path.isNotEmpty &&
                   _isAllowedWorkflowUploadFile(row.docFile!, uploadSources))
                 OfflineFileSource(row.docFile!.path,
-                    field: 'ucl_doc_' + row.id.toString(), filename: row.docFile!.name),
+                    field: 'ucl_doc_' + row.id.toString(),
+                    filename: row.docFile!.name),
             ],
           ],
           title: 'User checklist files',
@@ -9973,20 +10286,19 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       }
 
       final response = await _workflowPost(
-            _workflowRequestUri(
-              '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/user-checklist',
-              task,
-            ),
-            task,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'user_id': credentials.userId,
-              'api_token': credentials.apiToken,
-              'action_id': action['id'],
-              'items': items,
-            }),
-          )
-          .timeout(Duration(seconds: 30));
+        _workflowRequestUri(
+          '/API/workflow/item-runs/$_resolvedWorkflowItemRunId/user-checklist',
+          task,
+        ),
+        task,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'user_id': credentials.userId,
+          'api_token': credentials.apiToken,
+          'action_id': action['id'],
+          'items': items,
+        }),
+      ).timeout(Duration(seconds: 30));
       final message =
           _successMessageOrThrow(response, 'User checklist submitted');
       _showSnackBar(message);
@@ -10107,11 +10419,10 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
   }
 
   Future<void> _openNativeCreateIndent({String? projectIdOverride}) async {
-    final projectId =
-        (projectIdOverride?.trim().isNotEmpty == true
-                ? projectIdOverride!.trim()
-                : _resolveCreateIndentProjectId()) ??
-            '';
+    final projectId = (projectIdOverride?.trim().isNotEmpty == true
+            ? projectIdOverride!.trim()
+            : _resolveCreateIndentProjectId()) ??
+        '';
     final projectName = _resolveCreateIndentProjectName(projectId);
 
     if (!mounted) return;
@@ -10142,9 +10453,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       'data-wf-project-id',
       'data_wf_project_id',
     ]) {
-      final fromAction = (_actionConfigValue(key) ?? action[key])
-          ?.toString()
-          .trim();
+      final fromAction =
+          (_actionConfigValue(key) ?? action[key])?.toString().trim();
       if (fromAction != null && fromAction.isNotEmpty) return fromAction;
     }
 
@@ -10182,9 +10492,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       'run_project_name',
       'erp_project_name',
     ]) {
-      final fromAction = (_actionConfigValue(key) ?? action[key])
-          ?.toString()
-          .trim();
+      final fromAction =
+          (_actionConfigValue(key) ?? action[key])?.toString().trim();
       if (fromAction != null && fromAction.isNotEmpty) return fromAction;
       final fromTask = task[key]?.toString().trim();
       if (fromTask != null && fromTask.isNotEmpty) return fromTask;
@@ -10282,9 +10591,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
         if (livePath.isNotEmpty) return livePath;
       }
     }
-    final configured = (source['submit_url'] ??
-            source['submit_endpoint'] ??
-            '')
+    final configured = (source['submit_url'] ?? source['submit_endpoint'] ?? '')
         .toString()
         .trim();
     if (configured.isNotEmpty) return configured;
@@ -10361,8 +10668,9 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       return approveButtonLabel;
     }
 
-    final approveLabel =
-        _actionConfigValueFrom(sourceAction, 'approve_label')?.toString().trim();
+    final approveLabel = _actionConfigValueFrom(sourceAction, 'approve_label')
+        ?.toString()
+        .trim();
     if (approveLabel != null && approveLabel.isNotEmpty) return approveLabel;
 
     final submitLabel = _actionConfigValueFrom(
@@ -10384,9 +10692,8 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final isReadOnly = !canUpdate || isSubmitted;
     final heading =
         _actionConfigValueFrom(textAction, 'heading')?.toString().trim();
-    final title = heading?.isNotEmpty == true
-        ? heading!
-        : _label('Material request');
+    final title =
+        heading?.isNotEmpty == true ? heading! : _label('Material request');
     final submitLabel =
         _actionConfigValueFrom(textAction, 'submit_button_label')
                     ?.toString()
@@ -10401,18 +10708,17 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final linesNeedingQuantity =
         _mapListFlexible(textAction['lines_needing_quantity']);
     final quantityUnits = _stringList(textAction['quantity_units']);
-    final allowUserAddedLines =
-        textAction['allow_user_added_lines'] == true;
+    final allowUserAddedLines = textAction['allow_user_added_lines'] == true;
     final userAddedLinesLabel =
         _actionConfigValueFrom(textAction, 'user_added_lines_label')
-                ?.toString()
+                    ?.toString()
+                    .trim()
+                    .isNotEmpty ==
+                true
+            ? _actionConfigValueFrom(textAction, 'user_added_lines_label')
+                .toString()
                 .trim()
-                .isNotEmpty ==
-            true
-        ? _actionConfigValueFrom(textAction, 'user_added_lines_label')
-            .toString()
-            .trim()
-        : 'Add other';
+            : 'Add other';
     final indentEnabled = _workflowTextListIndentEnabled(textAction);
     final createsIndent = textAction['creates_indent'] == true;
     final indentTarget =
@@ -10438,7 +10744,16 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
                 linesNeedingQuantity: linesNeedingQuantity,
                 quantityUnits: quantityUnits.isNotEmpty
                     ? quantityUnits
-                    : const ['', 'Bags', 'CFT', 'CUM', 'Kg', 'MT', 'Nos', 'Units'],
+                    : const [
+                        '',
+                        'Bags',
+                        'CFT',
+                        'CUM',
+                        'Kg',
+                        'MT',
+                        'Nos',
+                        'Units'
+                      ],
                 allowUserAddedLines: allowUserAddedLines,
                 userAddedLinesLabel: userAddedLinesLabel,
                 indentEnabled: indentEnabled,
@@ -10464,8 +10779,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
 
   bool get _canUpdateTask => canUpdateWorkflowTask(task);
 
-  dynamic _currentActionResponse() =>
-      _actionResponsePayloadFor(action);
+  dynamic _currentActionResponse() => _actionResponsePayloadFor(action);
 
   Map<String, dynamic>? _priorPictureChoiceListFrom(
     Map<String, dynamic> pickAction,
@@ -10517,11 +10831,13 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final canUpdate = fresh.canUpdate ?? _canUpdateTask;
     final response = _configMap(_actionResponsePayloadFor(listAction));
     final isReadOnly = !canUpdate || response?['submitted'] == true;
-    final heading =
-        _actionConfigValueFrom(listAction, 'heading')?.toString().trim().isNotEmpty ==
-                true
-            ? _actionConfigValueFrom(listAction, 'heading').toString().trim()
-            : null;
+    final heading = _actionConfigValueFrom(listAction, 'heading')
+                ?.toString()
+                .trim()
+                .isNotEmpty ==
+            true
+        ? _actionConfigValueFrom(listAction, 'heading').toString().trim()
+        : null;
     final title = heading ?? _label('Picture choice list');
     final submitLabel =
         _actionConfigValueFrom(listAction, 'submit_button_label')
@@ -10644,11 +10960,13 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
     final isReadOnly = !canUpdate || response?['submitted'] == true;
     final pickOptions = _pictureChoicePickOptions(pickAction);
     final priorList = _priorPictureChoiceListFrom(pickAction);
-    final heading =
-        _actionConfigValueFrom(pickAction, 'heading')?.toString().trim().isNotEmpty ==
-                true
-            ? _actionConfigValueFrom(pickAction, 'heading').toString().trim()
-            : null;
+    final heading = _actionConfigValueFrom(pickAction, 'heading')
+                ?.toString()
+                .trim()
+                .isNotEmpty ==
+            true
+        ? _actionConfigValueFrom(pickAction, 'heading').toString().trim()
+        : null;
     final title = heading ?? _label('Pick from list');
     final submitLabel =
         _actionConfigValueFrom(pickAction, 'submit_button_label')
@@ -10677,8 +10995,7 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
             ? _PictureChoicePickReadOnlyView(response: response ?? {})
             : pickOptions.isEmpty
                 ? _ResponseEmptyState(
-                    message:
-                        'Complete picture choice list task first.',
+                    message: 'Complete picture choice list task first.',
                   )
                 : _PictureChoicePickSheet(
                     options: pickOptions,
@@ -10731,15 +11048,14 @@ class _WorkflowActionButtonState extends State<WorkflowActionButton> {
       }
 
       final response = await _workflowPost(
-            _workflowRequestUri(endpoint, task),
-            task,
-            headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
-              'X-Api-Token': credentials.apiToken,
-            },
-            body: body,
-          )
-          .timeout(Duration(seconds: 30));
+        _workflowRequestUri(endpoint, task),
+        task,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-Api-Token': credentials.apiToken,
+        },
+        body: body,
+      ).timeout(Duration(seconds: 30));
       print(
         '[PictureChoicePick] endpoint=$endpoint '
         'absolute=${_absoluteWorkflowUrl(endpoint)} '
@@ -10911,7 +11227,8 @@ Future<_WorkflowCredentials> _workflowCredentials() async {
   return _WorkflowCredentials(userId: userId, apiToken: apiToken);
 }
 
-String _workflowResponseMessageOrThrow(http.Response response, String fallback) {
+String _workflowResponseMessageOrThrow(
+    http.Response response, String fallback) {
   if (SessionManager.instance.isSessionInvalidResponse(response)) {
     SessionManager.instance.handleResponse(
       response,
@@ -11088,10 +11405,9 @@ class _WorkflowTextListSheetState extends State<_WorkflowTextListSheet> {
         _customRows.isEmpty) {
       _addCustomRow();
       if (_customRows.isNotEmpty) {
-        _customRows.first.nameController.text =
-            _materialCatalog.isNotEmpty
-                ? _materialCatalog.first.toString()
-                : 'Cement';
+        _customRows.first.nameController.text = _materialCatalog.isNotEmpty
+            ? _materialCatalog.first.toString()
+            : 'Cement';
         if (widget.indentEnabled) {
           _customRows.first.quantityController.text = '1';
         }
@@ -11136,8 +11452,7 @@ class _WorkflowTextListSheetState extends State<_WorkflowTextListSheet> {
   }
 
   String? _validate() {
-    final totalLines =
-        widget.standardLines.length + _customRows.length;
+    final totalLines = widget.standardLines.length + _customRows.length;
     if (totalLines == 0) {
       return 'Add at least one material line.';
     }
@@ -11450,9 +11765,8 @@ class _WorkflowTextListQuantityRow extends StatelessWidget {
               SizedBox(width: 10),
               Expanded(
                 child: DropdownButtonFormField<String>(
-                  value: quantityUnits.contains(unit)
-                      ? unit
-                      : quantityUnits.first,
+                  value:
+                      quantityUnits.contains(unit) ? unit : quantityUnits.first,
                   items: quantityUnits
                       .map(
                         (option) => DropdownMenuItem<String>(
@@ -11730,9 +12044,9 @@ class _WorkflowTextListIndentLinkCard extends StatelessWidget {
           indentId: indentId,
         );
     final materialUrl = _firstString(indent, [
-      'view_material_url',
-      'view_material_path',
-    ]) ??
+          'view_material_url',
+          'view_material_path',
+        ]) ??
         _textListIndentPath(
           textAction['view_material_path'],
           indentId: indentId,
@@ -11807,7 +12121,8 @@ class _WorkflowTextListLinkButton extends StatelessWidget {
         padding: EdgeInsets.symmetric(vertical: 4),
         child: Row(
           children: [
-            Icon(Icons.open_in_new, size: 16, color: AppTheme.getPrimaryColor(context)),
+            Icon(Icons.open_in_new,
+                size: 16, color: AppTheme.getPrimaryColor(context)),
             SizedBox(width: 6),
             Expanded(
               child: Text(
@@ -11872,9 +12187,7 @@ class _KypMaterialShiftRow {
 
   _KypMaterialShiftRow({required this.item})
       : quantityController = TextEditingController(
-          text: item.draftShiftQty > 0
-              ? _formatKypQty(item.draftShiftQty)
-              : '',
+          text: item.draftShiftQty > 0 ? _formatKypQty(item.draftShiftQty) : '',
         );
 
   void dispose() {
@@ -11980,9 +12293,7 @@ class _KypMaterialShiftSheetState extends State<_KypMaterialShiftSheet> {
             (row) => _KypFinalListRow(
               material: _firstString(row, ['material', 'name']) ?? '',
               remaining: _parseKypQty(
-                    row['remaining'] ??
-                        row['remaining_qty'] ??
-                        row['quantity'],
+                    row['remaining'] ?? row['remaining_qty'] ?? row['quantity'],
                   ) ??
                   0,
               unit: _firstString(row, ['unit']) ?? '',
@@ -12209,9 +12520,7 @@ class _KypMaterialShiftSheetState extends State<_KypMaterialShiftSheet> {
                   ? 'Loading projects...'
                   : selectedProjectName ?? 'Select source project',
           icon: Icons.outbox_outlined,
-          onTap: widget.skipProjectGates ||
-                  _isSubmitting ||
-                  _isLoadingProjects
+          onTap: widget.skipProjectGates || _isSubmitting || _isLoadingProjects
               ? null
               : _pickSourceProject,
           isError: _projectError != null,
@@ -12373,9 +12682,7 @@ class _KypMaterialShiftReadOnlyView extends StatelessWidget {
           (row) => _KypFinalListRow(
             material: _firstString(row, ['material', 'name']) ?? '',
             remaining: _parseKypQty(
-                  row['remaining'] ??
-                      row['remaining_qty'] ??
-                      row['quantity'],
+                  row['remaining'] ?? row['remaining_qty'] ?? row['quantity'],
                 ) ??
                 0,
             unit: _firstString(row, ['unit']) ?? '',
@@ -12766,8 +13073,7 @@ class _KypMaterialShiftRowCard extends StatelessWidget {
                 flex: 3,
                 child: TextField(
                   controller: row.quantityController,
-                  keyboardType:
-                      TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => onChanged(),
                   style: TextStyle(
                     color: AppTheme.getTextPrimary(context),
@@ -13020,8 +13326,8 @@ class _KypProjectPickerSheetState extends State<_KypProjectPickerSheet> {
                                           Text(
                                             name,
                                             style: TextStyle(
-                                              color:
-                                                  AppTheme.getTextPrimary(context),
+                                              color: AppTheme.getTextPrimary(
+                                                  context),
                                               fontSize: 13.5,
                                               fontWeight: FontWeight.w900,
                                             ),
@@ -13437,9 +13743,8 @@ class _ResponseEntryCard extends StatelessWidget {
             SizedBox(height: showTitle ? 14 : 0),
             _ResponseSectionHeader(
               icon: Icons.attach_file_rounded,
-              label: uniqueFiles.length == 1
-                  ? 'Uploaded file'
-                  : 'Uploaded files',
+              label:
+                  uniqueFiles.length == 1 ? 'Uploaded file' : 'Uploaded files',
             ),
             SizedBox(height: 10),
             ...uniqueFiles.map(
@@ -13767,21 +14072,21 @@ class _ResponseFileTile extends StatelessWidget {
     final url = _workflowAttachmentUrl(file);
     final name = _displayFileName(
       _firstString(file, [
-            'original_filename',
-            'filename',
-            'file_name',
-            'document_name',
-            'name',
-          ]),
+        'original_filename',
+        'filename',
+        'file_name',
+        'document_name',
+        'name',
+      ]),
       fallback: 'Uploaded file',
     );
     final contentType = _firstString(file, ['content_type', 'mime_type']);
     final isImage =
         url != null && _isImageAttachment(url, contentType: contentType);
-    final isVideo =
-        url != null && _isVideoAttachment(url, contentType: contentType, name: name);
-    final isPdf =
-        url != null && _isPdfAttachment(url, contentType: contentType, name: name);
+    final isVideo = url != null &&
+        _isVideoAttachment(url, contentType: contentType, name: name);
+    final isPdf = url != null &&
+        _isPdfAttachment(url, contentType: contentType, name: name);
 
     return InkWell(
       onTap: url == null
@@ -13824,7 +14129,8 @@ class _ResponseFileTile extends StatelessWidget {
                         fit: BoxFit.cover,
                         cacheWidth: 120,
                         cacheHeight: 120,
-                        errorBuilder: (_, __, ___) => _fileIcon(context, isVideo: isVideo, isPdf: isPdf),
+                        errorBuilder: (_, __, ___) =>
+                            _fileIcon(context, isVideo: isVideo, isPdf: isPdf),
                       )
                     : _fileIcon(context, isVideo: isVideo, isPdf: isPdf),
               ),
@@ -13916,7 +14222,9 @@ class _ResponseFileTile extends StatelessWidget {
     return Icon(
       isVideo
           ? Icons.videocam_outlined
-          : (isPdf ? Icons.picture_as_pdf_outlined : Icons.insert_drive_file_outlined),
+          : (isPdf
+              ? Icons.picture_as_pdf_outlined
+              : Icons.insert_drive_file_outlined),
       color: AppTheme.getPrimaryColor(context),
       size: 24,
     );
@@ -14172,9 +14480,8 @@ class _UploadedProgressCarouselCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final imageUrl = imageFile == null
-        ? null
-        : _workflowAttachmentUrl(imageFile!);
+    final imageUrl =
+        imageFile == null ? null : _workflowAttachmentUrl(imageFile!);
     final absoluteUrl =
         imageUrl == null ? null : _absoluteWorkflowUrl(imageUrl);
 
@@ -14570,7 +14877,8 @@ List<String> _workflowFormatsFromAction(
   final explicit = _normalizeAllowedFormats(_stringList(action[key]));
   if (explicit.isNotEmpty) return explicit;
 
-  final allowed = _normalizeAllowedFormats(_stringList(action['allowed_formats']));
+  final allowed =
+      _normalizeAllowedFormats(_stringList(action['allowed_formats']));
   if (allowed.isNotEmpty) {
     final derived = fromAllowed(allowed);
     if (derived.isNotEmpty) return derived;
@@ -14702,8 +15010,8 @@ _WorkflowUploadSourceConfig _resolveWorkflowUploadSources(
       allowCamera: action['allow_live_image'] != false,
       allowDocument: action['allow_document_upload'] != false &&
           documentFormats.isNotEmpty,
-      allowVideo: action['allow_video_upload'] != false &&
-          videoFormats.isNotEmpty,
+      allowVideo:
+          action['allow_video_upload'] != false && videoFormats.isNotEmpty,
       imageFormats: imageFormats,
       documentFormats: documentFormats,
       videoFormats: videoFormats,
@@ -14721,8 +15029,8 @@ _WorkflowUploadSourceConfig _resolveWorkflowUploadSources(
           imageFormats.isNotEmpty,
       allowDocument: action['allow_document_upload'] != false &&
           documentFormats.isNotEmpty,
-      allowVideo: action['allow_video_upload'] != false &&
-          videoFormats.isNotEmpty,
+      allowVideo:
+          action['allow_video_upload'] != false && videoFormats.isNotEmpty,
       imageFormats: imageFormats,
       documentFormats: documentFormats,
       videoFormats: videoFormats,
@@ -14843,15 +15151,13 @@ _WorkflowUploadSourceConfig _resolveUserChecklistUploadSources(
     allowCamera: allowImage,
     allowDocument: allowDocument,
     allowVideo: allowVideo,
-    imageFormats: allowImage
-        ? _workflowImageFormats.toList(growable: false)
-        : const [],
+    imageFormats:
+        allowImage ? _workflowImageFormats.toList(growable: false) : const [],
     documentFormats: allowDocument
         ? _workflowDocumentFormats.toList(growable: false)
         : const [],
-    videoFormats: allowVideo
-        ? _workflowVideoFormats.toList(growable: false)
-        : const [],
+    videoFormats:
+        allowVideo ? _workflowVideoFormats.toList(growable: false) : const [],
   );
 }
 
@@ -14900,8 +15206,7 @@ bool _looksLikeDocument(String value) {
 }
 
 bool _isWorkflowDocumentUpload(_SelectedUploadFile file) {
-  return _looksLikeDocument(file.name) ||
-      _looksLikeDocument(file.path);
+  return _looksLikeDocument(file.name) || _looksLikeDocument(file.path);
 }
 
 bool _isWorkflowVideoUpload(_SelectedUploadFile file) {
@@ -14920,7 +15225,8 @@ bool _shouldSendLiveImageOnlyUpload({
   required List<_SelectedUploadFile> files,
 }) {
   if (files.isEmpty) return false;
-  if (files.any(_isWorkflowVideoUpload) || files.any(_isWorkflowDocumentUpload)) {
+  if (files.any(_isWorkflowVideoUpload) ||
+      files.any(_isWorkflowDocumentUpload)) {
     return false;
   }
   return cameraOnly || files.every(_isWorkflowLiveImageUpload);
@@ -15039,7 +15345,8 @@ Future<_SelectedUploadFile> _finalizeVideoUploadFile({
       : (normalizedFormats.isNotEmpty ? normalizedFormats.first : 'mp4');
   var name = sourceName.trim();
   if (!_looksLikeVideo(name)) {
-    final timestamp = DateFormat('yyyyMMdd_HHmmss').format(CaptureTime.nowLocal());
+    final timestamp =
+        DateFormat('yyyyMMdd_HHmmss').format(CaptureTime.nowLocal());
     name = 'video_$timestamp.$preferredExt';
   }
 
@@ -15274,7 +15581,9 @@ Future<_SelectedUploadFile?> _recordWorkflowVideoFile({
     videoFormats: videoFormats,
   );
 
-  if (!_isAllowedWorkflowUploadFile(finalized, _WorkflowUploadSourceConfig(
+  if (!_isAllowedWorkflowUploadFile(
+      finalized,
+      _WorkflowUploadSourceConfig(
         allowGallery: false,
         allowCamera: false,
         allowVideo: true,
@@ -15303,64 +15612,67 @@ Future<_SelectedUploadFile?> _recordWorkflowVideoFile({
   return finalized;
 }
 
-
-  // BIL-77: send a workflow upload; if there is no network, save it on the
-  // phone and throw OfflineUploadQueued (shown as the "saved" message).
-  Future<http.StreamedResponse> _bil77WorkflowSend(
-    http.MultipartRequest request,
-    Map? task, {
-    required List<OfflineFileSource> sources,
-    required String title,
-    Duration timeout = const Duration(seconds: 90),
-  }) async {
-    if (sources.isEmpty) {
-      return _workflowSend(request, task).timeout(timeout);
-    }
-    final clientId = newOfflineId();
-    request.fields['client_upload_id'] = clientId;
-    final nav = <String, String>{};
-    void putNav(String key, dynamic val) {
-      final s = (val ?? '').toString().trim();
-      if (s.isNotEmpty && s.toLowerCase() != 'null' && !nav.containsKey(key)) {
-        nav[key] = s;
-      }
-    }
-    putNav('task_id', task?['id'] ?? task?['task_id']);
-    putNav('item_run_id',
-        task?['workflow_item_run_id'] ?? task?['item_run_id'] ?? request.fields['item_run_id']);
-    putNav('project_id', task?['project_id'] ?? request.fields['project_id']);
-    putNav('project_name', task?['project_name'] ?? task?['client_name']);
-
-    Future<void> queue() async {
-      await OfflineUploads.instance.enqueue(
-        kind: 'workflow_upload',
-        title: title,
-        nav: nav,
-        steps: [
-          offlineMultipartStep(
-            request,
-            sources,
-            success: '2xx_not_false',
-            userId: request.fields['user_id'],
-            timeoutSeconds: 300,
-          )..clientId = clientId,
-        ],
-      );
-      throw const OfflineUploadQueued('workflow');
-    }
-
-    if (!await OfflineUploads.instance.isOnline()) {
-      await queue();
-    }
-    try {
-      return await _workflowSend(request, task).timeout(timeout);
-    } catch (e) {
-      if (isConnectionError(e) || offlineIsNetworkFailure(e)) {
-        await queue();
-      }
-      rethrow;
+// BIL-77: send a workflow upload; if there is no network, save it on the
+// phone and throw OfflineUploadQueued (shown as the "saved" message).
+Future<http.StreamedResponse> _bil77WorkflowSend(
+  http.MultipartRequest request,
+  Map? task, {
+  required List<OfflineFileSource> sources,
+  required String title,
+  Duration timeout = const Duration(seconds: 90),
+}) async {
+  if (sources.isEmpty) {
+    return _workflowSend(request, task).timeout(timeout);
+  }
+  final clientId = newOfflineId();
+  request.fields['client_upload_id'] = clientId;
+  final nav = <String, String>{};
+  void putNav(String key, dynamic val) {
+    final s = (val ?? '').toString().trim();
+    if (s.isNotEmpty && s.toLowerCase() != 'null' && !nav.containsKey(key)) {
+      nav[key] = s;
     }
   }
+
+  putNav('task_id', task?['id'] ?? task?['task_id']);
+  putNav(
+      'item_run_id',
+      task?['workflow_item_run_id'] ??
+          task?['item_run_id'] ??
+          request.fields['item_run_id']);
+  putNav('project_id', task?['project_id'] ?? request.fields['project_id']);
+  putNav('project_name', task?['project_name'] ?? task?['client_name']);
+
+  Future<void> queue() async {
+    await OfflineUploads.instance.enqueue(
+      kind: 'workflow_upload',
+      title: title,
+      nav: nav,
+      steps: [
+        offlineMultipartStep(
+          request,
+          sources,
+          success: '2xx_not_false',
+          userId: request.fields['user_id'],
+          timeoutSeconds: 300,
+        )..clientId = clientId,
+      ],
+    );
+    throw const OfflineUploadQueued('workflow');
+  }
+
+  if (!await OfflineUploads.instance.isOnline()) {
+    await queue();
+  }
+  try {
+    return await _workflowSend(request, task).timeout(timeout);
+  } catch (e) {
+    if (isConnectionError(e) || offlineIsNetworkFailure(e)) {
+      await queue();
+    }
+    rethrow;
+  }
+}
 
 void _appendWorkflowVideoDurationField(
   http.MultipartRequest request,
@@ -15396,7 +15708,8 @@ class _WorkflowVideoRecorderPage extends StatefulWidget {
       _WorkflowVideoRecorderPageState();
 }
 
-class _WorkflowVideoRecorderPageState extends State<_WorkflowVideoRecorderPage> {
+class _WorkflowVideoRecorderPageState
+    extends State<_WorkflowVideoRecorderPage> {
   CameraController? _controller;
   bool _initializing = true;
   String? _initError;
@@ -15690,7 +16003,8 @@ Map<String, dynamic>? _indentPoResponseFor(
       _decodeResponsePayload(task['workflow_action_responses']);
   if (decodedTaskResponses is Map) {
     candidates.add(
-      decodedTaskResponses[actionId?.toString()] ?? decodedTaskResponses[actionId],
+      decodedTaskResponses[actionId?.toString()] ??
+          decodedTaskResponses[actionId],
     );
   } else if (decodedTaskResponses is List) {
     for (final item in decodedTaskResponses) {
@@ -15715,14 +16029,12 @@ String _indentPoSavedText(
   Map<String, dynamic> action,
 ) {
   final response = _indentPoResponseFor(task, action) ?? {};
-  return (
-    response['upload_comment'] ??
-        response['comment'] ??
-        response['value'] ??
-        response['text'] ??
-        action['upload_comment'] ??
-        ''
-  )
+  return (response['upload_comment'] ??
+          response['comment'] ??
+          response['value'] ??
+          response['text'] ??
+          action['upload_comment'] ??
+          '')
       .toString()
       .trim();
 }
@@ -15772,9 +16084,8 @@ String? _indentPoStepPreview(
     final files = _indentPoSavedFiles(task, action);
     if (text.isEmpty && files.isEmpty) return null;
     if (files.isEmpty) return text.isEmpty ? null : text;
-    final mediaBit = files.length == 1
-        ? '1 media file'
-        : '${files.length} media files';
+    final mediaBit =
+        files.length == 1 ? '1 media file' : '${files.length} media files';
     if (text.isEmpty) return mediaBit;
     final short = text.length > 40 ? '${text.substring(0, 40)}…' : text;
     return '$short · $mediaBit';
@@ -15782,12 +16093,18 @@ String? _indentPoStepPreview(
   final files = _indentPoSavedFiles(task, action);
   if (files.isEmpty) return null;
   if (kind == _IndentPoSiteProofKind.video) {
-    return files.length == 1 ? 'Video uploaded' : '${files.length} videos uploaded';
+    return files.length == 1
+        ? 'Video uploaded'
+        : '${files.length} videos uploaded';
   }
   if (kind == _IndentPoSiteProofKind.image) {
-    return files.length == 1 ? 'Photo uploaded' : '${files.length} photos uploaded';
+    return files.length == 1
+        ? 'Photo uploaded'
+        : '${files.length} photos uploaded';
   }
-  return files.length == 1 ? '1 file uploaded' : '${files.length} files uploaded';
+  return files.length == 1
+      ? '1 file uploaded'
+      : '${files.length} files uploaded';
 }
 
 String? _indentPoStepThumbnailUrl(
@@ -15828,23 +16145,22 @@ Future<String> _submitIndentPoWorkflowTextUpload({
 }) async {
   final credentials = await _workflowCredentials();
   final response = await _workflowPost(
-        _workflowRequestUri(
-          '/API/workflow/item-runs/$itemRunId/upload',
-          task,
-        ),
-        task,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Api-Token': credentials.apiToken,
-        },
-        body: jsonEncode({
-          'user_id': credentials.userId,
-          'api_token': credentials.apiToken,
-          'action_id': action['id']?.toString() ?? '',
-          'comment': comment,
-        }),
-      )
-      .timeout(const Duration(seconds: 30));
+    _workflowRequestUri(
+      '/API/workflow/item-runs/$itemRunId/upload',
+      task,
+    ),
+    task,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Api-Token': credentials.apiToken,
+    },
+    body: jsonEncode({
+      'user_id': credentials.userId,
+      'api_token': credentials.apiToken,
+      'action_id': action['id']?.toString() ?? '',
+      'comment': comment,
+    }),
+  ).timeout(const Duration(seconds: 30));
   return _workflowResponseMessageOrThrow(response, 'Saved');
 }
 
@@ -15879,11 +16195,9 @@ Future<_NearSiteCheckResult> _checkIndentPoNearSite({
   final siteLocation = _parseSiteLocation(
     _indentPoActionValue(action, 'site_location') ?? action['site_location'],
   );
-  final availableRaw =
-      _indentPoActionValue(action, 'site_location_available');
-  final available = availableRaw == null
-      ? siteLocation != null
-      : _truthyValue(availableRaw);
+  final availableRaw = _indentPoActionValue(action, 'site_location_available');
+  final available =
+      availableRaw == null ? siteLocation != null : _truthyValue(availableRaw);
 
   _logNearSiteUploadConfig(
     task: task,
@@ -15891,8 +16205,8 @@ Future<_NearSiteCheckResult> _checkIndentPoNearSite({
     itemRunId: itemRunId,
     requireNearSite: requireNearSite,
     nearSiteRadiusMeters: radius,
-    siteLocationRaw:
-        _indentPoActionValue(action, 'site_location') ?? action['site_location'],
+    siteLocationRaw: _indentPoActionValue(action, 'site_location') ??
+        action['site_location'],
     siteLocationAvailableRaw: availableRaw,
     siteLocationAvailable: available,
     parsedSiteLocation: siteLocation,
@@ -16171,7 +16485,8 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
                 if (!sheetContext.mounted) return;
                 setSheetState(() => applyNearSite(nearSiteResult));
                 if (!nearSiteResult.ok) {
-                  final dialogResult = await showLocationRequiredDialog(context);
+                  final dialogResult =
+                      await showLocationRequiredDialog(context);
                   if (dialogResult == LocationRequiredDialogResult.recheck &&
                       sheetContext.mounted) {
                     nearSiteResult = await checkNearSite();
@@ -16187,8 +16502,7 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
 
               var uploadLat = nearSiteResult.latitude;
               var uploadLng = nearSiteResult.longitude;
-              if (requireNearSite &&
-                  (uploadLat == null || uploadLng == null)) {
+              if (requireNearSite && (uploadLat == null || uploadLng == null)) {
                 final dialogResult = await showLocationRequiredDialog(context);
                 if (dialogResult == LocationRequiredDialogResult.recheck &&
                     sheetContext.mounted) {
@@ -16244,7 +16558,8 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
                 request.fields['upload_comment'] = value;
                 request.fields['comment'] = value;
               }
-              if (kind == _IndentPoSiteProofKind.image && selectedFiles.isNotEmpty) {
+              if (kind == _IndentPoSiteProofKind.image &&
+                  selectedFiles.isNotEmpty) {
                 request.fields['live_image_only'] = 'true';
                 final first = selectedFiles.first;
                 if (first.capturedAt != null) {
@@ -16264,7 +16579,8 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
                 task,
                 sources: [
                   for (final file in selectedFiles)
-                    OfflineFileSource(file.path, field: 'files', filename: file.name),
+                    OfflineFileSource(file.path,
+                        field: 'files', filename: file.name),
                 ],
                 title: 'Site proof upload',
               );
@@ -16282,9 +16598,9 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
               } catch (_) {
                 decoded = null;
               }
-              final taskCompleted = (decoded is Map &&
-                      decoded['task_completed'] == true) ||
-                  _truthyValue(action['completes_task']);
+              final taskCompleted =
+                  (decoded is Map && decoded['task_completed'] == true) ||
+                      _truthyValue(action['completes_task']);
               submitResult = _IndentPoSiteProofSubmitResult(
                 success: true,
                 taskCompleted: taskCompleted,
@@ -16302,8 +16618,7 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
               );
               if (sheetContext.mounted) Navigator.pop(sheetContext);
             } catch (e) {
-              final errorMessage =
-                  userFacingError(e);
+              final errorMessage = userFacingError(e);
               if (errorMessage.isNotEmpty) {
                 await _showWorkflowUploadAlert(
                   context,
@@ -16346,29 +16661,31 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
                 const SizedBox(height: 12),
                 if (requireNearSite && !MobileLiveTestWorkflow.isTask(task))
                   _NearSiteStatusBanner(
-                  isChecking: isCheckingLocation,
-                  error: nearSiteError,
-                  distanceMeters: distanceMeters,
-                  radiusMeters: _intValue(
-                        _indentPoActionValue(action, 'near_site_radius_meters'),
-                      ) ??
-                      500,
-                  siteLatitude: _parseSiteLocation(
-                    _indentPoActionValue(action, 'site_location') ??
-                        action['site_location'],
-                  )?.latitude,
-                  siteLongitude: _parseSiteLocation(
-                    _indentPoActionValue(action, 'site_location') ??
-                        action['site_location'],
-                  )?.longitude,
-                  showOpenSettings: openSettingsHint,
-                  onRecheck: isSubmitting ? null : refreshLocation,
-                  onOpenSettings: openSettingsHint
-                      ? () async {
-                          await LocationService.openRelevantLocationSettings();
-                        }
-                      : null,
-                ),
+                    isChecking: isCheckingLocation,
+                    error: nearSiteError,
+                    distanceMeters: distanceMeters,
+                    radiusMeters: _intValue(
+                          _indentPoActionValue(
+                              action, 'near_site_radius_meters'),
+                        ) ??
+                        500,
+                    siteLatitude: _parseSiteLocation(
+                      _indentPoActionValue(action, 'site_location') ??
+                          action['site_location'],
+                    )?.latitude,
+                    siteLongitude: _parseSiteLocation(
+                      _indentPoActionValue(action, 'site_location') ??
+                          action['site_location'],
+                    )?.longitude,
+                    showOpenSettings: openSettingsHint,
+                    onRecheck: isSubmitting ? null : refreshLocation,
+                    onOpenSettings: openSettingsHint
+                        ? () async {
+                            await LocationService
+                                .openRelevantLocationSettings();
+                          }
+                        : null,
+                  ),
                 if (kind == _IndentPoSiteProofKind.text) ...[
                   const SizedBox(height: 14),
                   _SheetTextField(
@@ -16473,8 +16790,7 @@ Future<_IndentPoSiteProofSubmitResult> _presentIndentPoSiteProofAction({
   );
 
   commentController.dispose();
-  return submitResult ??
-      const _IndentPoSiteProofSubmitResult(success: false);
+  return submitResult ?? const _IndentPoSiteProofSubmitResult(success: false);
 }
 
 Future<void> _showWorkflowUploadAlert(
@@ -16950,8 +17266,8 @@ class _SelectedUploadFilesPreview extends StatelessWidget {
         if (otherFiles.isNotEmpty) ...[
           if (imageFiles.isNotEmpty) const SizedBox(height: 10),
           ...otherFiles.map((file) {
-            final isVideo = file.videoDurationSeconds != null ||
-                _looksLikeVideo(file.name);
+            final isVideo =
+                file.videoDurationSeconds != null || _looksLikeVideo(file.name);
             return Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Container(
@@ -16975,7 +17291,8 @@ class _SelectedUploadFilesPreview extends StatelessWidget {
                     Expanded(
                       child: Text(
                         file.capturedAt == null
-                            ? _displayFileName(file.name, fallback: 'Selected file')
+                            ? _displayFileName(file.name,
+                                fallback: 'Selected file')
                             : '${_displayFileName(file.name, fallback: 'Selected file')} • ${DateFormat('dd MMM, hh:mm a').format(file.capturedAt!)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -17133,8 +17450,7 @@ class _NearSiteStatusBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final hasError = error != null && error!.isNotEmpty;
     final bg = hasError ? const Color(0xFF3F1D1D) : const Color(0xFF14532D);
-    final border =
-        hasError ? const Color(0xFF7F1D1D) : const Color(0xFF166534);
+    final border = hasError ? const Color(0xFF7F1D1D) : const Color(0xFF166534);
     final ink = hasError ? const Color(0xFFFCA5A5) : const Color(0xFF6EE7B7);
     final distanceText = distanceMeters == null
         ? null
@@ -17177,8 +17493,7 @@ class _NearSiteStatusBanner extends StatelessWidget {
                       ? 'Checking your distance from the project site…'
                       : (hasError
                           ? error!
-                          : (distanceText ??
-                              'You are near the project site.')),
+                          : (distanceText ?? 'You are near the project site.')),
                   style: TextStyle(
                     color: ink,
                     fontSize: 12,
@@ -17408,7 +17723,8 @@ class _UserChecklistFollowupSheetState
     ];
   }
 
-  Future<void> _setSelectedFile(String itemId, _SelectedUploadFile? file) async {
+  Future<void> _setSelectedFile(
+      String itemId, _SelectedUploadFile? file) async {
     if (file != null &&
         !_isAllowedWorkflowUploadFile(file, widget.uploadSources)) {
       if (!mounted) return;
@@ -17539,14 +17855,12 @@ class _UserChecklistFollowupSheetState
             selectedFile: _selectedFiles[itemId],
             commentError: _commentErrors[itemId],
             fileError: _fileErrors[itemId],
-            onPickGallery:
-                _isSubmitting ? null : () => _pickGallery(itemId),
+            onPickGallery: _isSubmitting ? null : () => _pickGallery(itemId),
             onPickCamera: _isSubmitting ? null : () => _pickCamera(itemId),
             onPickDocument: _isSubmitting ? null : () => _pickDocument(itemId),
             onPickVideo: _isSubmitting ? null : () => _pickVideo(itemId),
-            onRemoveFile: _isSubmitting
-                ? null
-                : () => _setSelectedFile(itemId, null),
+            onRemoveFile:
+                _isSubmitting ? null : () => _setSelectedFile(itemId, null),
             showItemHeader: showItemHeader,
             onCommentChanged: () {
               if (_commentErrors[itemId] != null) {
@@ -17617,7 +17931,8 @@ class _ChecklistFollowupItemCard extends StatelessWidget {
         _firstString(item, ['label', 'name', 'title']) ?? 'Checklist follow-up';
     final originalComment = _firstString(item, ['comment', 'note', 'remarks']);
     final title = originalComment != null &&
-            titleRaw.trim().toLowerCase() == originalComment.trim().toLowerCase()
+            titleRaw.trim().toLowerCase() ==
+                originalComment.trim().toLowerCase()
         ? 'Checklist follow-up'
         : titleRaw;
     final originalFiles = _followupItemFiles(item);
@@ -17700,9 +18015,7 @@ class _ChecklistFollowupItemCard extends StatelessWidget {
             SizedBox(height: 16),
             _ResponseSectionHeader(
               icon: Icons.chat_bubble_outline_rounded,
-              label: requireComment
-                  ? 'Response comment *'
-                  : 'Response comment',
+              label: requireComment ? 'Response comment *' : 'Response comment',
             ),
             SizedBox(height: 8),
             TextField(
@@ -18816,7 +19129,8 @@ class _PictureChoiceListSheet extends StatefulWidget {
   });
 
   @override
-  State<_PictureChoiceListSheet> createState() => _PictureChoiceListSheetState();
+  State<_PictureChoiceListSheet> createState() =>
+      _PictureChoiceListSheetState();
 }
 
 class _PictureChoiceListSheetState extends State<_PictureChoiceListSheet> {
@@ -18862,7 +19176,8 @@ class _PictureChoiceListSheetState extends State<_PictureChoiceListSheet> {
 
   void _addRow() {
     setState(() {
-      _rows.add(_PictureChoiceListRowState(id: _generatePictureChoiceOptionId()));
+      _rows.add(
+          _PictureChoiceListRowState(id: _generatePictureChoiceOptionId()));
       _formError = null;
     });
   }
@@ -19155,7 +19470,8 @@ class _PictureChoicePickSheet extends StatefulWidget {
   });
 
   @override
-  State<_PictureChoicePickSheet> createState() => _PictureChoicePickSheetState();
+  State<_PictureChoicePickSheet> createState() =>
+      _PictureChoicePickSheetState();
 }
 
 class _PictureChoicePickSheetState extends State<_PictureChoicePickSheet> {
@@ -19175,14 +19491,12 @@ class _PictureChoicePickSheetState extends State<_PictureChoicePickSheet> {
     if (_isSubmitting) return;
 
     final note = _noteController.text.trim();
-    if (_selectedOptionId == null ||
-        (widget.requireNote && note.isEmpty)) {
+    if (_selectedOptionId == null || (widget.requireNote && note.isEmpty)) {
       setState(() {
         _selectionError =
             _selectedOptionId == null ? 'Please select one option.' : null;
-        _noteError = widget.requireNote && note.isEmpty
-            ? 'Comment is required.'
-            : null;
+        _noteError =
+            widget.requireNote && note.isEmpty ? 'Comment is required.' : null;
       });
       return;
     }
@@ -19544,9 +19858,8 @@ class _ActionChipButton extends StatelessWidget {
     final effectiveColor = disabled ? AppTheme.mutedGrey : color;
     final isPrimary = !isOutlined && !disabled;
     // Soft tinted fills keep action identity without neon solid blocks.
-    final fillColor = isPrimary
-        ? effectiveColor.withValues(alpha: 0.12)
-        : _premiumSurface;
+    final fillColor =
+        isPrimary ? effectiveColor.withValues(alpha: 0.12) : _premiumSurface;
     final contentColor = isPrimary ? effectiveColor : _premiumInk;
     final iconColor = isPrimary ? effectiveColor : effectiveColor;
 
@@ -21808,7 +22121,9 @@ Future<void> _openWorkflowAttachment(
     }
 
     var initialIndex = imageUrls.indexWhere(
-      (item) => _normalizePhotoDedupeKey(item) == _normalizePhotoDedupeKey(absoluteUrl),
+      (item) =>
+          _normalizePhotoDedupeKey(item) ==
+          _normalizePhotoDedupeKey(absoluteUrl),
     );
     if (initialIndex < 0) initialIndex = 0;
 
@@ -22080,8 +22395,7 @@ Future<http.Response> _postWorkflowMultipart({
   Map<String, String>? headers,
   Map? task,
 }) async {
-  final boundary =
-      '----buildahome-${DateTime.now().microsecondsSinceEpoch}';
+  final boundary = '----buildahome-${DateTime.now().microsecondsSinceEpoch}';
   final body = BytesBuilder();
 
   void writeLine(String line) {
@@ -22116,13 +22430,12 @@ Future<http.Response> _postWorkflowMultipart({
   writeLine('--$boundary--');
 
   return _workflowPost(
-        uri,
-        task,
-        headers: {
-          'Content-Type': 'multipart/form-data; boundary=$boundary',
-          ...?headers,
-        },
-        body: body.toBytes(),
-      )
-      .timeout(const Duration(seconds: 60));
+    uri,
+    task,
+    headers: {
+      'Content-Type': 'multipart/form-data; boundary=$boundary',
+      ...?headers,
+    },
+    body: body.toBytes(),
+  ).timeout(const Duration(seconds: 60));
 }

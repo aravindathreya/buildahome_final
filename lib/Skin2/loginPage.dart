@@ -20,7 +20,9 @@ import '../services/push/notification_permission_controller.dart';
 import '../services/push/push_notification_service.dart';
 import '../services/screen_capture_policy.dart';
 import '../services/data_provider.dart';
+import '../services/offline/offline_upload_queue.dart';
 import '../services/profile_picture_service.dart';
+import '../widgets/offline_upload_banner.dart';
 import '../widgets/opening_project_splash.dart';
 
 class LoginScreenNew extends StatefulWidget {
@@ -89,6 +91,7 @@ class LoginScreenNewState extends State<LoginScreenNew>
   @override
   void initState() {
     super.initState();
+    OfflineUploadBannerHost.enterAuthScreen();
     _minSplashFuture = Future<void>.delayed(_minSplashDuration);
 
     _otpFocusNodes = List.generate(
@@ -112,6 +115,8 @@ class LoginScreenNewState extends State<LoginScreenNew>
 
   @override
   void dispose() {
+    OfflineUploadBannerHost.leaveAuthScreen();
+    unawaited(OfflineUploads.instance.refresh());
     _splashWatchdog?.cancel();
     DataProvider().releaseStartupLoads();
     _resendTimer?.cancel();
@@ -388,30 +393,48 @@ class LoginScreenNewState extends State<LoginScreenNew>
     await PushNotificationService.instance.markAppReady();
   }
 
-  /// Normalize to E.164-style +91XXXXXXXXXX for Indian numbers.
-  String? normalizePhone(String raw) {
-    final digits = raw.replaceAll(RegExp(r'[^\d+]'), '').trim();
-    if (digits.isEmpty) return null;
+  /// Normalize phone input: Indian numbers -> +91XXXXXXXXXX, explicit international
+  /// (+/00) -> +<digits>, and bare national international numbers (7-10 digits)
+  /// stay as bare digits for backend country resolution.
+  static String? normalizePhoneNumber(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final hasPlus = trimmed.startsWith('+');
+    final digitsOnly = trimmed.replaceAll(RegExp(r'\D'), '');
+    if (digitsOnly.isEmpty) return null;
 
-    String cleaned = digits;
-    if (cleaned.startsWith('+')) {
-      cleaned = cleaned.substring(1);
+    var explicitIntl = hasPlus;
+    var cleaned = digitsOnly;
+    if (!hasPlus && cleaned.startsWith('00') && cleaned.length >= 9) {
+      explicitIntl = true;
+      cleaned = cleaned.substring(2);
+    }
+
+    if (explicitIntl) {
+      if (cleaned.length >= 8 && cleaned.length <= 15) {
+        return '+$cleaned';
+      }
+      return null;
     }
 
     if (cleaned.length == 10 && RegExp(r'^[6-9]\d{9}$').hasMatch(cleaned)) {
       return '+91$cleaned';
     }
-    if (cleaned.length == 12 && cleaned.startsWith('91')) {
-      final local = cleaned.substring(2);
-      if (RegExp(r'^[6-9]\d{9}$').hasMatch(local)) {
-        return '+$cleaned';
-      }
+    if (cleaned.length == 11 &&
+        cleaned.startsWith('0') &&
+        RegExp(r'^[6-9]\d{9}$').hasMatch(cleaned.substring(1))) {
+      return '+91${cleaned.substring(1)}';
     }
     if (cleaned.length >= 11 && cleaned.length <= 15) {
       return '+$cleaned';
     }
+    if (cleaned.length >= 7 && cleaned.length <= 10) {
+      return cleaned;
+    }
     return null;
   }
+
+  String? normalizePhone(String raw) => normalizePhoneNumber(raw);
 
   String getCTAButtonText() {
     if (showOtpField) return 'Verify & sign in';
@@ -1371,7 +1394,7 @@ class LoginScreenNewState extends State<LoginScreenNew>
                                           FilteringTextInputFormatter.allow(
                                             RegExp(r'[0-9+\s-]'),
                                           ),
-                                          LengthLimitingTextInputFormatter(15),
+                                          LengthLimitingTextInputFormatter(22),
                                         ],
                                         style: TextStyle(
                                           color: _formText,

@@ -4,8 +4,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../Skin2/loginPage.dart';
 import '../app_navigator.dart';
 import '../chat_v1/chat_v1_api.dart';
+import '../chat_v1/chat_v1_controller.dart';
 import '../chat_v1/chat_v1_project_summaries.dart';
 import '../chat_v1/chat_v1_socket.dart';
+import 'offline/offline_read_cache.dart';
+import 'offline/offline_upload_queue.dart';
 import 'app_deep_link_service.dart';
 import 'client_generation_service.dart';
 import 'client_portal_service.dart';
@@ -38,12 +41,18 @@ class AppLogout {
     } catch (_) {}
     DataProvider().clearData();
     ChatProjectSummaryStore.instance.clear();
+    try {
+      ChatV1Controller.instance.clearSessionMemory();
+    } catch (_) {}
     MobileQuickActionsService.instance.clearMemory();
     MobileMoreMenuService.instance.clearMemory();
     MobileBottomNavService.instance.clearMemory();
     MobileDocumentsService.instance.clearMemory();
     AppDeepLinkService.instance.onLoggedOut();
     ProfilePictureService.onLoggedOut();
+    try {
+      OfflineUploads.instance.onLoggedOut();
+    } catch (_) {}
     LoginScreenNew.preferFreshLogin = true;
   }
 
@@ -78,6 +87,12 @@ class AppLogout {
       await NotificationService.instance.clear();
     } catch (e) {
       print('[AppLogout] NotificationService.clear failed: $e');
+    }
+
+    try {
+      await OfflineReadCache.instance.clearAll();
+    } catch (e) {
+      print('[AppLogout] OfflineReadCache.clearAll failed: $e');
     }
 
     try {
@@ -122,6 +137,10 @@ class AppLogout {
     } catch (e) {
       print('[AppLogout] MobileLiveTestCredentials.clearLocal failed: $e');
     }
+
+    try {
+      OfflineUploads.instance.onLoggedOut();
+    } catch (_) {}
 
     // Keep this true until LoginScreenNew consumes it.
     LoginScreenNew.preferFreshLogin = true;

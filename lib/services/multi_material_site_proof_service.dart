@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/approved_po.dart';
 import '../models/multi_material_site_proof.dart';
 import 'api_base.dart';
 import 'api_http.dart';
@@ -13,6 +14,18 @@ import 'offline/offline_upload_queue.dart';
 import 'offline/offline_upload_steps.dart';
 import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 import '../user_facing_error.dart';
+
+class OfflineMaterialEntry {
+  const OfflineMaterialEntry({
+    required this.materialKey,
+    required this.quantityReceivedToday,
+    this.comment = '',
+  });
+
+  final String materialKey;
+  final String quantityReceivedToday;
+  final String comment;
+}
 
 /// Client for the multi-material site-proof APIs.
 class MultiMaterialSiteProofService {
@@ -55,7 +68,338 @@ class MultiMaterialSiteProofService {
       payload['item_run_id'] =
           int.tryParse(itemRunId!.trim()) ?? itemRunId.trim();
     }
+    await _saveSessionCache(
+      indentId: indentId,
+      itemRunId: itemRunId,
+      payload: payload,
+    );
     return MultiMaterialSiteProofSession.fromJson(payload);
+  }
+
+  static String _sessionCacheKey(String indentId, String? itemRunId) =>
+      'mm_site_proof_session_v1_${indentId.trim()}_${(itemRunId ?? '').trim()}';
+
+  static String _sessionIndentCacheKey(String indentId) =>
+      'mm_site_proof_session_v1_${indentId.trim()}';
+
+  Future<void> _saveSessionCache({
+    required String indentId,
+    String? itemRunId,
+    required Map<String, dynamic> payload,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final encoded = jsonEncode(payload);
+      await prefs.setString(_sessionIndentCacheKey(indentId), encoded);
+      if ((itemRunId ?? '').trim().isNotEmpty) {
+        await prefs.setString(_sessionCacheKey(indentId, itemRunId), encoded);
+      }
+    } catch (_) {}
+  }
+
+  Future<MultiMaterialSiteProofSession?> loadCachedSession({
+    required String indentId,
+    String? itemRunId,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      String? raw;
+      if ((itemRunId ?? '').trim().isNotEmpty) {
+        raw = prefs.getString(_sessionCacheKey(indentId, itemRunId));
+      }
+      raw ??= prefs.getString(_sessionIndentCacheKey(indentId));
+      if (raw == null || raw.trim().isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return MultiMaterialSiteProofSession.fromJson(
+        Map<String, dynamic>.from(decoded),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static MultiMaterialSiteProofSession? buildOfflineFallbackSession({
+    required String indentId,
+    required String itemRunId,
+    required Map<String, dynamic> task,
+    ApprovedPo? approvedPo,
+  }) {
+    String pick(dynamic value) {
+      final s = (value ?? '').toString().trim();
+      if (s.isEmpty || s.toLowerCase() == 'null') return '';
+      return s;
+    }
+
+    final parsedIndentId =
+        int.tryParse(indentId.trim()) ?? approvedPo?.indentId ?? 0;
+    final runStr = pick(itemRunId).isNotEmpty
+        ? pick(itemRunId)
+        : (pick(task['workflow_item_run_id']).isNotEmpty
+            ? pick(task['workflow_item_run_id'])
+            : (pick(task['item_run_id']).isNotEmpty
+                ? pick(task['item_run_id'])
+                : pick(approvedPo?.siteProofItemRunId)));
+    final parsedRunId = int.tryParse(runStr) ?? 0;
+    if (parsedRunId <= 0) return null;
+
+    final lines = <MultiMaterialLine>[];
+    String mkKey(int idx, String name, String unit) =>
+        '$idx|${name.trim().toLowerCase()}|${unit.trim().toLowerCase()}';
+
+    if (approvedPo != null && approvedPo.materials.isNotEmpty) {
+      for (var i = 0; i < approvedPo.materials.length; i++) {
+        final m = approvedPo.materials[i];
+        if (m.material.trim().isEmpty) continue;
+        final rem = m.remainingQuantity.trim().isNotEmpty
+            ? m.remainingQuantity.trim()
+            : m.quantity.trim();
+        lines.add(MultiMaterialLine(
+          materialKey: mkKey(i, m.material, m.unit),
+          material: m.material.trim(),
+          unit: m.unit.trim(),
+          orderedQuantity: m.quantity.trim(),
+          previouslyReceivedQuantity: m.previouslyReceivedQuantity.trim(),
+          remainingQuantity: rem,
+        ));
+      }
+    } else if (approvedPo != null && approvedPo.material.trim().isNotEmpty) {
+      lines.add(MultiMaterialLine(
+        materialKey: mkKey(0, approvedPo.material, approvedPo.unit),
+        material: approvedPo.material.trim(),
+        unit: approvedPo.unit.trim(),
+        orderedQuantity: approvedPo.quantity.trim(),
+        previouslyReceivedQuantity: '0',
+        remainingQuantity: approvedPo.quantity.trim(),
+      ));
+    } else {
+      Map<String, dynamic> meta = {};
+      if (task['spawn_meta'] is Map) {
+        meta = Map<String, dynamic>.from(task['spawn_meta'] as Map);
+      } else if (task['workflow_item_result'] is Map &&
+          (task['workflow_item_result'] as Map)['spawn_meta'] is Map) {
+        meta = Map<String, dynamic>.from(
+          (task['workflow_item_result'] as Map)['spawn_meta'] as Map,
+        );
+      }
+      var mat = pick(task['material']).isNotEmpty
+          ? pick(task['material'])
+          : pick(meta['material']);
+      var qty = pick(meta['quantity']).isNotEmpty
+          ? pick(meta['quantity'])
+          : pick(task['quantity']);
+      var unit = pick(meta['unit']).isNotEmpty
+          ? pick(meta['unit'])
+          : pick(task['unit']);
+      if (mat.isEmpty && task['workflow_project_indents'] is List) {
+        final indents = task['workflow_project_indents'] as List;
+        if (indents.isNotEmpty && indents.first is Map) {
+          final first = Map<String, dynamic>.from(indents.first as Map);
+          mat = pick(first['material']);
+          if (qty.isEmpty) qty = pick(first['quantity']);
+          if (unit.isEmpty) unit = pick(first['unit']);
+        }
+      }
+      if (mat.isEmpty) {
+        final note = [task['note'], task['s_note'], task['description']]
+            .whereType<Object>()
+            .map((e) => e.toString())
+            .join('\n');
+        final m = RegExp(r'Material:\s*(.+)', caseSensitive: false)
+            .firstMatch(note);
+        if (m != null) mat = pick(m.group(1));
+      }
+      if (mat.isEmpty) {
+        mat = 'PO Material';
+      }
+      lines.add(MultiMaterialLine(
+        materialKey: mkKey(0, mat, unit),
+        material: mat,
+        unit: unit,
+        orderedQuantity: qty,
+        previouslyReceivedQuantity: '0',
+        remainingQuantity: qty,
+      ));
+    }
+
+    final siteRaw =
+        task['site_location'] ?? task['project_site_location'] ?? task['site'];
+    MultiMaterialSiteLocation? siteLoc;
+    if (siteRaw is Map) {
+      siteLoc = MultiMaterialSiteLocation.fromJson(
+        Map<String, dynamic>.from(siteRaw),
+      );
+    } else if (siteRaw is String && siteRaw.trim().isNotEmpty) {
+      siteLoc = MultiMaterialSiteLocation.tryParse(siteRaw);
+    }
+
+    final projName = (approvedPo?.projectName ?? '').trim().isNotEmpty
+        ? approvedPo!.projectName.trim()
+        : pick(task['project_name']);
+    final projNo = (approvedPo?.projectNumber ?? '').trim().isNotEmpty
+        ? approvedPo!.projectNumber.trim()
+        : pick(task['project_number']);
+    final poNo = (approvedPo != null && approvedPo.poNumber.trim().isNotEmpty)
+        ? approvedPo.displayPoNumber()
+        : pick(task['po_number']);
+
+    return MultiMaterialSiteProofSession(
+      indentId: parsedIndentId,
+      itemRunId: parsedRunId,
+      projectName: projName,
+      projectNumber: projNo,
+      poNumber: poNo,
+      siteProofFlow: 'multi',
+      materialCount: lines.length,
+      materials: lines,
+      common: MultiMaterialCommonFields.fromJson(const {}),
+      siteLocation: siteLoc,
+      siteLocationAvailable: siteLoc != null,
+      measurementUnitDefault: 'SFT',
+      status: 'draft',
+    );
+  }
+
+  /// Enqueues an entire offline site-proof submission (selected materials,
+  /// common details, delivery media, vehicle media, and final submit) as a
+  /// single ordered group that completes atomically when network returns.
+  Future<String> enqueueFullOfflineSubmit({
+    required String itemRunId,
+    required String title,
+    required List<OfflineMaterialEntry> materials,
+    required MultiMaterialCommonFields commonFields,
+    required List<File> deliveryFiles,
+    List<String> deliveryCapturedAts = const [],
+    required List<File> vehicleFiles,
+    List<String> vehicleCapturedAts = const [],
+    Map<String, String>? nav,
+  }) async {
+    final trimmedRun = itemRunId.trim();
+    final jsonHeaders = <String, String>{
+      'Accept': 'application/json',
+      'Content-Type': 'application/json',
+      'X-Api-Token': kOfflineTokenPlaceholder,
+      'Authorization': 'Bearer $kOfflineTokenPlaceholder',
+    };
+    final multipartHeaders = <String, String>{
+      'Accept': 'application/json',
+      'X-Api-Token': kOfflineTokenPlaceholder,
+      'Authorization': 'Bearer $kOfflineTokenPlaceholder',
+    };
+
+    final steps = <OfflineStep>[];
+
+    for (final m in materials) {
+      steps.add(OfflineStep(
+        encoding: 'json',
+        method: 'POST',
+        url: '$baseUrl/API/site_proof/multi_material/$trimmedRun/material',
+        headers: jsonHeaders,
+        jsonBody: <String, dynamic>{
+          'api_token': kOfflineTokenPlaceholder,
+          'user_id': kOfflineUserPlaceholder,
+          'material_key': m.materialKey,
+          'quantity_received_today': m.quantityReceivedToday,
+          if (m.comment.trim().isNotEmpty) 'comment': m.comment.trim(),
+        },
+        success: '2xx_not_false',
+        timeoutSeconds: 60,
+        label: 'Save material ${m.materialKey}',
+      ));
+    }
+
+    steps.add(OfflineStep(
+      encoding: 'json',
+      method: 'POST',
+      url: '$baseUrl/API/site_proof/multi_material/$trimmedRun/common',
+      headers: jsonHeaders,
+      jsonBody: <String, dynamic>{
+        'api_token': kOfflineTokenPlaceholder,
+        'user_id': kOfflineUserPlaceholder,
+        ...commonFields.toRequestBody(),
+      },
+      success: '2xx_not_false',
+      timeoutSeconds: 60,
+      label: 'Save delivery & vehicle details',
+    ));
+
+    if (deliveryFiles.isNotEmpty) {
+      steps.add(OfflineStep(
+        encoding: 'multipart',
+        method: 'POST',
+        url: '$baseUrl/API/site_proof/multi_material/$trimmedRun/common/upload',
+        headers: multipartHeaders,
+        fields: <String, String>{
+          'api_token': kOfflineTokenPlaceholder,
+          'user_id': kOfflineUserPlaceholder,
+          if (deliveryCapturedAts.isNotEmpty)
+            'captured_at': deliveryCapturedAts.join(','),
+        },
+        files: [
+          for (final f in deliveryFiles)
+            OfflineFilePart(
+              field: 'files',
+              path: f.path,
+              filename: f.path.split(Platform.pathSeparator).last,
+            ),
+        ],
+        success: '2xx_not_false',
+        clientIdField: 'client_upload_id',
+        clientId: newOfflineId(),
+        timeoutSeconds: 300,
+        label: 'Upload delivery proof media',
+      ));
+    }
+
+    if (vehicleFiles.isNotEmpty) {
+      steps.add(OfflineStep(
+        encoding: 'multipart',
+        method: 'POST',
+        url:
+            '$baseUrl/API/site_proof/multi_material/$trimmedRun/vehicle/upload',
+        headers: multipartHeaders,
+        fields: <String, String>{
+          'api_token': kOfflineTokenPlaceholder,
+          'user_id': kOfflineUserPlaceholder,
+          if (vehicleCapturedAts.isNotEmpty)
+            'captured_at': vehicleCapturedAts.join(','),
+        },
+        files: [
+          for (final f in vehicleFiles)
+            OfflineFilePart(
+              field: 'files',
+              path: f.path,
+              filename: f.path.split(Platform.pathSeparator).last,
+            ),
+        ],
+        success: '2xx_not_false',
+        clientIdField: 'client_upload_id',
+        clientId: newOfflineId(),
+        timeoutSeconds: 300,
+        label: 'Upload vehicle media',
+      ));
+    }
+
+    steps.add(OfflineStep(
+      encoding: 'json',
+      method: 'POST',
+      url: '$baseUrl/API/site_proof/multi_material/$trimmedRun/submit',
+      headers: jsonHeaders,
+      jsonBody: const <String, dynamic>{
+        'api_token': kOfflineTokenPlaceholder,
+        'user_id': kOfflineUserPlaceholder,
+      },
+      success: '2xx_not_false',
+      timeoutSeconds: 90,
+      label: 'Submit site proof',
+    ));
+
+    return OfflineUploads.instance.enqueue(
+      kind: 'multi_material_site_proof',
+      title: title,
+      nav: nav,
+      steps: steps,
+    );
   }
 
   Future<Map<String, dynamic>> saveMaterial({

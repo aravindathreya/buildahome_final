@@ -3,6 +3,7 @@ import 'package:flutter/rendering.dart';
 
 import 'app_theme.dart';
 import 'services/data_provider.dart';
+import 'services/project_completion_days.dart';
 import 'widgets/project_situation_switcher.dart';
 import 'widgets/skeleton_loader.dart';
 import 'widgets/tentative_handover_card.dart';
@@ -485,7 +486,9 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
     }
 
     if (_tasks.isEmpty) {
-      final showHandover = _remainingDays != null && !_isClient;
+      final showHandover = _remainingDays != null &&
+          projectConstructionHasStarted(DataProvider().clientProjectCompletion) &&
+          !_isClient;
       if (!showHandover && !_hasDelays) return _buildEmptyTimelineState();
       return RefreshIndicator(
         color: AppTheme.getPrimaryColor(context),
@@ -823,7 +826,9 @@ class ProjectTimelineScreenState extends State<ProjectTimelineScreen>
               ),
             ],
           ),
-          if (remaining != null && !_isClient) ...[
+          if (remaining != null &&
+              projectConstructionHasStarted(DataProvider().clientProjectCompletion) &&
+              !_isClient) ...[
             const SizedBox(height: 14),
             TentativeHandoverCard(
               remainingDays: remaining,

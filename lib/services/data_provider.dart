@@ -9,6 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api_http.dart';
 import 'client_generation_service.dart';
 import 'mobile_documents_service.dart';
+import 'offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
+import 'offline/offline_read_cache.dart';
 import 'session_manager.dart';
 import 'project_completion_days.dart';
 import '../user_facing_error.dart';
@@ -150,8 +152,117 @@ class DataProvider {
   /// User-scoped task list shared by Home, My Tasks, and View All Tasks.
   List<dynamic> cachedUserTasks = [];
   DateTime? lastUserTasksLoad;
+  bool lastProjectsFromCache = false;
+  bool lastUserTasksFromCache = false;
+  String? _userTasksHydratedKey;
   Future<void>? _userTasksInFlight;
   String? _userTasksInFlightKey;
+
+  Future<bool> hydrateProjectsFromCache() async {
+    final prefs = await SharedPreferences.getInstance();
+    final role = (prefs.getString('role') ?? currentRole ?? '').trim();
+    final userId = (prefs.getString('userId') ??
+            prefs.getString('user_id') ??
+            currentUserId ??
+            '')
+        .trim();
+    if (userId.isEmpty || role == 'Client') return false;
+
+    final savedSopMap = await OfflineReadCache.instance.getSalesSopMap(userId);
+    savedSopMap.forEach((erpId, sopId) {
+      if (_isValidSalesSopId(sopId, erpId)) {
+        _projectSalesSopByErpId.putIfAbsent(erpId, () => sopId);
+      }
+    });
+
+    if (projects.isEmpty) {
+      final snap = await OfflineReadCache.instance.getProjects(userId);
+      if (snap != null && snap.projects.isNotEmpty) {
+        projects = List<dynamic>.from(snap.projects);
+        upcomingSopProjects = List<dynamic>.from(snap.upcoming);
+        _absorbProjectSalesSopMappings(projects);
+        lastProjectsFromCache = true;
+      }
+    }
+    return projects.isNotEmpty;
+  }
+
+  Map<String, String> _extractProjectSalesSopMappings(Iterable<dynamic> rows) {
+    final out = <String, String>{};
+    for (final raw in rows) {
+      if (raw is! Map) continue;
+      final erpId = _stringValue(raw['id']) ?? _stringValue(raw['project_id']);
+      if (erpId == null) continue;
+      final sopId = _salesSopIdFromProjectMap(
+        Map<String, dynamic>.from(raw),
+        erpId,
+      );
+      if (sopId != null && _isValidSalesSopId(sopId, erpId)) {
+        out[erpId] = sopId;
+      }
+    }
+    return out;
+  }
+
+  void _absorbProjectSalesSopMappings(Iterable<dynamic> rows) {
+    _extractProjectSalesSopMappings(rows).forEach((erpId, sopId) {
+      _projectSalesSopByErpId[erpId] = sopId;
+    });
+  }
+
+  void rememberSalesSopMapping(String erpProjectId, String salesSopId) {
+    final erp = erpProjectId.trim();
+    final sop = salesSopId.trim();
+    if (erp.isEmpty || sop.isEmpty || !_isValidSalesSopId(sop, erp)) return;
+    _projectSalesSopByErpId[erp] = sop;
+  }
+
+  Future<bool> hydrateUserTasksFromCache({
+    String? projectId,
+    bool applyProjectId = false,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final role = prefs.getString('role') ?? currentRole;
+    final userId = (prefs.getString('userId') ??
+            prefs.getString('user_id') ??
+            currentUserId ??
+            '')
+        .trim();
+    if (userId.isEmpty) return false;
+
+    final resolvedProjectId =
+        (projectId ?? prefs.getString('project_id'))?.trim();
+    final isClient = (role ?? '').trim().toLowerCase() == 'client';
+    final applyProject = applyProjectId || isClient;
+    final scope = applyProject ? resolvedProjectId : null;
+    final cacheKey = '$userId|${scope ?? ''}';
+
+    if (cachedUserTasks.isEmpty || _userTasksHydratedKey != cacheKey) {
+      var fromFallbackAll = false;
+      var snap = await OfflineReadCache.instance.getUserTasks(
+        userId,
+        projectScope: scope,
+      );
+      if ((snap == null || snap.tasks.isEmpty) &&
+          scope != null &&
+          scope.isNotEmpty) {
+        snap = await OfflineReadCache.instance.getUserTasks(
+          userId,
+          projectScope: null,
+        );
+        fromFallbackAll = snap != null && snap.tasks.isNotEmpty;
+      }
+      if (snap != null && snap.tasks.isNotEmpty) {
+        cachedUserTasks = List<dynamic>.from(snap.tasks);
+        if (!fromFallbackAll) {
+          _userTasksHydratedKey = cacheKey;
+        }
+        lastUserTasksFromCache = true;
+        await cacheSalesSopIdsFromTasks(cachedUserTasks);
+      }
+    }
+    return cachedUserTasks.isNotEmpty;
+  }
 
   Future<void>? _openHomeInFlight;
   String? _openHomeKey;
@@ -201,6 +312,10 @@ class DataProvider {
       lastProjectsLoad = null;
     }
 
+    if (projects.isEmpty) {
+      await hydrateProjectsFromCache();
+    }
+
     projectsLoading = true;
     try {
       final payload = {
@@ -224,6 +339,22 @@ class DataProvider {
           final split = splitUpcomingSopRows(decoded);
           projects = split.projects;
           upcomingSopProjects = split.upcoming;
+          lastProjectsFromCache = false;
+          _absorbProjectSalesSopMappings(projects);
+          final uid = currentUserId!;
+          unawaited(
+            OfflineReadCache.instance.putProjects(
+              uid,
+              projects: projects,
+              upcoming: upcomingSopProjects,
+            ),
+          );
+          final sopMappings = _extractProjectSalesSopMappings(projects);
+          if (sopMappings.isNotEmpty) {
+            unawaited(
+              OfflineReadCache.instance.putSalesSopMappings(uid, sopMappings),
+            );
+          }
         } else {
           projects = [];
           print('[DataProvider] Unexpected response format: $decoded');
@@ -233,15 +364,15 @@ class DataProvider {
             '[DataProvider] Loaded ${projects.length} projects for user $currentUserId (role: $currentRole)');
       } else {
         print('[DataProvider] Failed to load projects: ${response.statusCode}');
-        if (projects.isEmpty) {
-          projects = [];
+        if (projects.isNotEmpty) {
+          lastProjectsFromCache = true;
         }
       }
     } catch (e) {
       if (e is SessionInvalidatedException) rethrow;
       print('[DataProvider] Error loading projects: $e');
-      if (projects.isEmpty) {
-        projects = [];
+      if (projects.isNotEmpty) {
+        lastProjectsFromCache = true;
       }
     } finally {
       projectsLoading = false;
@@ -1094,6 +1225,22 @@ class DataProvider {
       return mapped;
     }
 
+    // Disk read-cache lookup before hitting network
+    final uid = (prefs.getString('userId') ??
+            prefs.getString('user_id') ??
+            currentUserId ??
+            '')
+        .trim();
+    if (erpProjectId != null && erpProjectId.isNotEmpty && uid.isNotEmpty) {
+      final savedMap = await OfflineReadCache.instance.getSalesSopMap(uid);
+      final diskSop = savedMap[erpProjectId];
+      if (diskSop != null && _isValidSalesSopId(diskSop, erpProjectId)) {
+        _projectSalesSopByErpId[erpProjectId] = diskSop;
+        await _cacheSalesSopId(diskSop, erpProjectId);
+        return diskSop;
+      }
+    }
+
     // c) Lookup via sales_sop details (converted_project_id / id)
     final sopContext = await _fetchSalesSopDetailsContext(
       projectId: erpProjectId,
@@ -1346,6 +1493,18 @@ class DataProvider {
     await prefs.setString('sales_sop_id', salesSopId);
     if (erpProjectId != null && erpProjectId.isNotEmpty) {
       await prefs.setString('sales_sop_erp_project_id', erpProjectId);
+      _projectSalesSopByErpId[erpProjectId] = salesSopId;
+      final uid = (prefs.getString('userId') ??
+              prefs.getString('user_id') ??
+              currentUserId ??
+              '')
+          .trim();
+      if (uid.isNotEmpty) {
+        unawaited(
+          OfflineReadCache.instance
+              .putSalesSopMappings(uid, {erpProjectId: salesSopId}),
+        );
+      }
     } else {
       // Do not leave the previous project's pairing on a new sales_sop id.
       await prefs.remove('sales_sop_erp_project_id');
@@ -2828,6 +2987,13 @@ class DataProvider {
       return cachedUserTasks;
     }
 
+    if (cachedUserTasks.isEmpty || _userTasksHydratedKey != cacheKey) {
+      await hydrateUserTasksFromCache(
+        projectId: projectId,
+        applyProjectId: applyProjectId,
+      );
+    }
+
     final future = _fetchUserTasks(
       userId: currentUserId!,
       apiToken: currentApiToken!,
@@ -2837,6 +3003,21 @@ class DataProvider {
     _userTasksInFlightKey = cacheKey;
     try {
       await future;
+    } catch (e) {
+      if (e is SessionInvalidatedException) rethrow;
+      if (offlineIsNetworkFailure(e)) {
+        if (cachedUserTasks.isEmpty) {
+          await hydrateUserTasksFromCache(
+            projectId: projectId,
+            applyProjectId: applyProjectId,
+          );
+        }
+        if (cachedUserTasks.isNotEmpty) {
+          lastUserTasksFromCache = true;
+          return cachedUserTasks;
+        }
+      }
+      rethrow;
     } finally {
       if (identical(_userTasksInFlight, future)) {
         _userTasksInFlight = null;
@@ -2882,7 +3063,24 @@ class DataProvider {
     }
     cachedUserTasks = taskMap.values.toList();
     lastUserTasksLoad = DateTime.now();
+    lastUserTasksFromCache = false;
+    _userTasksHydratedKey = '$userId|${projectId ?? ''}';
     await cacheSalesSopIdsFromTasks(cachedUserTasks);
+    unawaited(
+      OfflineReadCache.instance.putUserTasks(
+        userId,
+        cachedUserTasks,
+        projectScope: projectId,
+      ),
+    );
+    if (_projectSalesSopByErpId.isNotEmpty) {
+      unawaited(
+        OfflineReadCache.instance.putSalesSopMappings(
+          userId,
+          Map<String, String>.from(_projectSalesSopByErpId),
+        ),
+      );
+    }
   }
 
   // Reload data (used when navigating to screens)
@@ -2948,6 +3146,8 @@ class DataProvider {
     lastUpdatesLoad = null;
     lastUserTasksLoad = null;
     cachedUserTasks = [];
+    lastUserTasksFromCache = false;
+    _userTasksHydratedKey = null;
     _workingSopDetailsUriByProject.clear();
     _projectDataInFlight = null;
     _projectDataInFlightId = null;
@@ -2971,6 +3171,7 @@ class DataProvider {
   // Clear all data (for logout)
   void clearData() {
     projects = [];
+    upcomingSopProjects = [];
     clientProjectId = null;
     clientSalesSopId = null;
     _projectSalesSopByErpId.clear();
@@ -3014,6 +3215,9 @@ class DataProvider {
     lastUpdatesLoad = null;
     lastUserTasksLoad = null;
     cachedUserTasks = [];
+    lastProjectsFromCache = false;
+    lastUserTasksFromCache = false;
+    _userTasksHydratedKey = null;
     _workingSopDetailsUriByProject.clear();
     _openHomeInFlight = null;
     _openHomeKey = null;

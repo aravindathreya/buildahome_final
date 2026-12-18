@@ -71,6 +71,18 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
 
   Future<void> _reload({bool forceProjects = true}) async {
     if (mounted) setState(() => _loadingProjects = _projects.isEmpty);
+    if (_projects.isEmpty || _store.byKey.value.isEmpty) {
+      await Future.wait([
+        DataProvider().hydrateProjectsFromCache(),
+        _store.hydrateFromCache(),
+      ]);
+      if (mounted && DataProvider().projects.isNotEmpty) {
+        setState(() {
+          _projects = List<dynamic>.from(DataProvider().projects);
+          _loadingProjects = false;
+        });
+      }
+    }
     await Future.wait([
       () async {
         try {
@@ -122,11 +134,14 @@ class _ChatV1ProjectsScreenState extends State<ChatV1ProjectsScreen> {
     try {
       final project = Map<String, dynamic>.from(row.project);
       final summarySop = row.summary?.salesSopId;
-      if (summarySop != null &&
-          summarySop.isNotEmpty &&
+      final cachedSop = DataProvider().cachedSalesSopId(project['id']?.toString());
+      final resolvedSop =
+          (summarySop != null && summarySop.isNotEmpty) ? summarySop : cachedSop;
+      if (resolvedSop != null &&
+          resolvedSop.isNotEmpty &&
           (project['sales_sop_id'] == null ||
               project['sales_sop_id'].toString().trim().isEmpty)) {
-        project['sales_sop_id'] = summarySop;
+        project['sales_sop_id'] = resolvedSop;
       }
       unawaited(ProjectPickerScreen.selectProject(project));
       if (!mounted) return;

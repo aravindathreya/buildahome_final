@@ -101,6 +101,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
   String? _pendingLinkMessageId;
   String? _pendingLinkBody;
   bool _showJump = false;
+  bool _showingOfflineCache = false;
   String? _error;
   String? _replyToId;
   String? _replyPreview;
@@ -150,6 +151,16 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
 
   String get _conversationId => widget.meta.id;
   String get _userId => ChatV1Controller.instance.currentUserId ?? '';
+
+  Map<String, String> _chatOfflineNav() {
+    final sopId = (ChatV1Controller.instance.salesSopId ?? '').trim();
+    return {
+      'kind': 'chat',
+      'conversation_id': _conversationId,
+      'title': widget.meta.title,
+      if (sopId.isNotEmpty) 'sales_sop_id': sopId,
+    };
+  }
   bool get _isErpTask => widget.meta.contextType == 'erp_task';
   bool get _readOnly => widget.meta.readOnly;
   bool get _othersTyping => _typingUserIds.isNotEmpty;
@@ -286,7 +297,20 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
 
   Future<void> _load() async {
     final ctrl = ChatV1Controller.instance;
-    final hadCache = _messages.isNotEmpty && !_loading;
+    var hadCache = _messages.isNotEmpty && !_loading;
+    if (!hadCache && widget._apiOverride == null) {
+      final diskCached = await ctrl.hydrateMessagesFromDisk(
+        _conversationId,
+        currentUserId: _userId,
+      );
+      if (diskCached != null && diskCached.isNotEmpty && mounted) {
+        setState(() {
+          _messages = _enrichReplyPreviews(diskCached);
+          _loading = false;
+        });
+        hadCache = true;
+      }
+    }
     final messagesAtStart = {
       for (final message in _messages) message.id: message
     };
@@ -410,6 +434,12 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       }
 
       ctrl.putCachedMessages(_conversationId, _messages);
+      if (mounted && _showingOfflineCache) {
+        setState(() => _showingOfflineCache = false);
+      }
+      if (widget._apiOverride == null) {
+        unawaited(ctrl.persistConversationMessages(_conversationId, rows));
+      }
 
       final newest = _messages.isNotEmpty ? _messages.last.id : null;
       // Keep the @ until the mention is actually in view. Otherwise marking
@@ -426,7 +456,10 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       if (!mounted) return;
       // Keep cached messages visible on refresh failure.
       if (hadCache) {
-        setState(() => _error = null);
+        setState(() {
+          _error = null;
+          _showingOfflineCache = true;
+        });
       } else {
         setState(() {
           _loading = false;
@@ -1306,6 +1339,9 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     var name = fileName ?? '';
     String? bil77CreatedId;
     try {
+      if (widget._apiOverride == null && !await OfflineUploads.instance.isOnline()) {
+        throw const SocketException('offline');
+      }
       // Upload the file BEFORE creating the message. Creating first left a
       // permanent text-only "Uploaded: <name>" message when the upload then
       // failed (expired session, network, timeout) with no file behind it.
@@ -1332,7 +1368,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
         body: body,
         parentMessageId: parentId,
         mentionedUserIds: mentionedUserIds,
-        clientMessageId: hasFile ? bil77MsgClientId : null,
+        clientMessageId: bil77MsgClientId,
       );
       bil77CreatedId =
           (created['id'] ?? created['message_id'])?.toString();
@@ -1425,40 +1461,46 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       setState(() => _sending = false);
 
     } catch (e) {
-      // BIL-77: no network -> save the file send and finish it later.
-      if (hasFile && await offlineShouldQueue(e)) {
+      // BIL-77: no network -> save the message / file send and finish it later.
+      if (widget._apiOverride == null && await offlineShouldQueue(e)) {
         try {
+          final preview = body.length > 40 ? '${body.substring(0, 40)}…' : body;
           final steps = await buildChatMessageSteps(
             conversationId: _conversationId,
             body: body,
             parentMessageId: parentId,
             mentionedUserIds: mentionedUserIds,
-            files: [
-              OfflineChatFile(
-                name: fileName,
-                bytes: fileBytes,
-                size: fileBytes.length,
-                contentType: _guessContentType(bil77Uploaded ? name : fileName),
-                uploadedUrl: bil77Uploaded ? url : null,
-                uploadedName: bil77Uploaded ? name : null,
-              ),
-            ],
+            files: hasFile
+                ? [
+                    OfflineChatFile(
+                      name: fileName,
+                      bytes: fileBytes,
+                      size: fileBytes.length,
+                      contentType: _guessContentType(bil77Uploaded ? name : fileName),
+                      uploadedUrl: bil77Uploaded ? url : null,
+                      uploadedName: bil77Uploaded ? name : null,
+                    ),
+                  ]
+                : const [],
             existingMessageId: bil77CreatedId,
             clientMessageId: bil77MsgClientId,
           );
           await OfflineUploads.instance.enqueue(
             kind: 'chat_message',
-            title: 'Chat file: ' + fileName,
+            title: hasFile ? 'Chat file: $fileName' : 'Chat message: $preview',
             steps: steps,
+            nav: _chatOfflineNav(),
           );
           if (!mounted) return;
+          _clearReply();
           setState(() => _sending = false);
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text(offlineQueuedMessage)),
           );
           return;
         } catch (_) {}
-      }      if (!mounted) return;
+      }
+      if (!mounted) return;
       setState(() => _sending = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(userFacingError(e))),
@@ -1831,6 +1873,7 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
             kind: 'chat_message',
             title: 'Chat files: ' + batch.map((b) => b.name).join(', '),
             steps: steps,
+            nav: _chatOfflineNav(),
           );
           _composer.clear();
           _stopMyTyping();
@@ -2198,6 +2241,30 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
                 ),
               if (_pinnedMessageId != null && _pinnedMessageId!.isNotEmpty)
                 _pinnedBanner(context),
+              if (_showingOfflineCache)
+                Container(
+                  width: double.infinity,
+                  color: ChatV1Theme.card(context),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.cloud_off_rounded,
+                        size: 14,
+                        color: ChatV1Theme.textMuted(context),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Offline · showing saved messages',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: ChatV1Theme.textSecondary(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               Expanded(child: _body(context)),
               // Important is a view-only feed for everyone.
               if (!_readOnly &&
@@ -2827,6 +2894,9 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
     }
     final next = _editedMessageBody(msg.body, parsed, nextVisible);
     try {
+      if (widget._apiOverride == null && !await OfflineUploads.instance.isOnline()) {
+        throw const SocketException('offline');
+      }
       final updated = await _api.editMessage(msg.id, body: next);
       var body = next;
       if (updated.isNotEmpty) {
@@ -2843,6 +2913,25 @@ class _ChatV1ConversationScreenState extends State<ChatV1ConversationScreen> {
       );
       _toast('Message updated');
     } catch (e) {
+      if (widget._apiOverride == null && await offlineShouldQueue(e)) {
+        try {
+          await OfflineUploads.instance.enqueue(
+            kind: 'chat_edit',
+            title: 'Edit message',
+            steps: [buildChatEditMessageStep(messageId: msg.id, body: next)],
+            nav: _chatOfflineNav(),
+          );
+          if (!mounted) return;
+          _upsertMessage(
+            msg.copyWith(
+              body: next,
+              edited: true,
+            ),
+          );
+          _toast(offlineQueuedMessage);
+          return;
+        } catch (_) {}
+      }
       if (!mounted) return;
       _toast(userFacingError(e));
     }

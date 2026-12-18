@@ -22,6 +22,7 @@ import '../widgets/location_required_dialog.dart';
 import '../widgets/site_proof_partial_delivery_dialogs.dart';
 import '../widgets/themed_scaffold.dart';
 import '../user_facing_error.dart';
+import '../services/offline/offline_chat_steps.dart' show offlineIsNetworkFailure;
 import '../services/offline/offline_upload_queue.dart';
 
 enum _WizardPhase { select, evidence, success }
@@ -149,6 +150,7 @@ class _MultiMaterialSiteProofScreenState
   bool _autosaving = false;
   bool _applyingSession = false;
   bool _loading = true;
+  bool _offlineMode = false;
   bool _busy = false;
   String? _error;
   String? _selectValidation;
@@ -331,11 +333,54 @@ class _MultiMaterialSiteProofScreenState
     return _drafts.putIfAbsent(key, () => _MaterialDraft(materialKey: key));
   }
 
+  Future<MultiMaterialSiteProofSession?> _resolveOfflineSession() async {
+    final cached = await _service.loadCachedSession(
+      indentId: widget.indentId,
+      itemRunId: widget.itemRunId,
+    );
+    if (cached != null && cached.itemRunId > 0) return cached;
+    return MultiMaterialSiteProofService.buildOfflineFallbackSession(
+      indentId: widget.indentId,
+      itemRunId: widget.itemRunId,
+      task: widget.task,
+      approvedPo: widget.approvedPo,
+    );
+  }
+
   Future<void> _bootstrap() async {
     setState(() {
       _loading = true;
       _error = null;
     });
+
+    Future<void> finishWithSession(
+      MultiMaterialSiteProofSession session, {
+      required bool offline,
+    }) async {
+      _applySession(session);
+      setState(() {
+        _offlineMode = offline;
+        _loading = false;
+      });
+      if (widget.restoreCapture) await _restoreLostCapture();
+      await _refreshLocation(showFailureDialog: !offline);
+    }
+
+    final online = await OfflineUploads.instance.isOnline();
+    if (!online) {
+      final fallback = await _resolveOfflineSession();
+      if (!mounted) return;
+      if (fallback != null && fallback.itemRunId > 0) {
+        await finishWithSession(fallback, offline: true);
+        return;
+      }
+      setState(() {
+        _loading = false;
+        _error = 'No internet connection. Check your network and try again.';
+      });
+      return;
+    }
+
     try {
       final session = await _service.fetchSession(
         indentId: widget.indentId,
@@ -352,12 +397,20 @@ class _MultiMaterialSiteProofScreenState
         });
         return;
       }
-      _applySession(session);
-      setState(() => _loading = false);
-      if (widget.restoreCapture) await _restoreLostCapture();
-      await _refreshLocation();
+      await finishWithSession(session, offline: false);
     } catch (e) {
       if (!mounted) return;
+      final networkIssue = isConnectionError(e) ||
+          offlineIsNetworkFailure(e) ||
+          !(await OfflineUploads.instance.isOnline());
+      if (networkIssue) {
+        final fallback = await _resolveOfflineSession();
+        if (!mounted) return;
+        if (fallback != null && fallback.itemRunId > 0) {
+          await finishWithSession(fallback, offline: true);
+          return;
+        }
+      }
       setState(() {
         _loading = false;
         _error = userFacingError(e);
@@ -435,6 +488,7 @@ class _MultiMaterialSiteProofScreenState
   }
 
   Future<void> _autosaveCommonFields() async {
+    if (!OfflineUploads.instance.online) return;
     if (_busy || _autosaving || _itemRunId.isEmpty) return;
     _autosaving = true;
     try {
@@ -459,6 +513,7 @@ class _MultiMaterialSiteProofScreenState
   }
 
   Future<void> _autosaveSelectedMaterials() async {
+    if (!OfflineUploads.instance.online) return;
     if (_itemRunId.isEmpty) return;
     for (final line in _selectedMaterials) {
       final draft = _draftFor(line.materialKey);
@@ -785,8 +840,80 @@ class _MultiMaterialSiteProofScreenState
     }
 
     final normalizedVehicle = vehicleRaw;
+    final commonFields = MultiMaterialCommonFields(
+      measurement: _measurementController.text.trim(),
+      measurementUnit: _storedMeasurementUnit(),
+      siteComment: _siteCommentController.text.trim(),
+      vehicleNumber: normalizedVehicle,
+      vehicleType: _vehicleType,
+      driverName: _driverNameController.text.trim(),
+      driverPhone: _driverPhoneController.text.trim(),
+      vehicleComment: _vehicleCommentController.text.trim(),
+    );
+
+    Future<void> queueEntireProofOffline() async {
+      final matEntries = <OfflineMaterialEntry>[
+        for (final line in _selectedMaterials)
+          OfflineMaterialEntry(
+            materialKey: line.materialKey,
+            quantityReceivedToday:
+                _draftFor(line.materialKey).quantityReceivedToday.trim(),
+            comment: _draftFor(line.materialKey).comment,
+          ),
+      ];
+      final deliveryFiles = <_LocalMedia>[
+        ..._commonPhotos,
+        ..._commonVideos,
+      ].where((m) => !m.uploaded).toList();
+      final vehicleFiles = <_LocalMedia>[
+        ..._vehiclePhotos,
+        ..._vehicleVideos,
+      ].where((m) => !m.uploaded).toList();
+
+      final poTitle = _subtitle.trim().isNotEmpty
+          ? 'Site proof · $_subtitle'
+          : 'Site proof · Indent #${widget.indentId}';
+      final nav = <String, String>{};
+      final tid = (widget.task['id'] ?? '').toString().trim();
+      if (tid.isNotEmpty) nav['task_id'] = tid;
+      if (_itemRunId.isNotEmpty) nav['item_run_id'] = _itemRunId;
+      final pid =
+          (widget.task['project_id'] ?? widget.approvedPo?.projectId ?? '')
+              .toString()
+              .trim();
+      if (pid.isNotEmpty && pid != '0') nav['project_id'] = pid;
+
+      await _service.enqueueFullOfflineSubmit(
+        itemRunId: _itemRunId,
+        title: poTitle,
+        materials: matEntries,
+        commonFields: commonFields,
+        deliveryFiles: deliveryFiles.map((m) => m.file).toList(),
+        deliveryCapturedAts: deliveryFiles
+            .map((m) => m.capturedAt)
+            .whereType<DateTime>()
+            .map(CaptureTime.toOffsetIso)
+            .toList(),
+        vehicleFiles: vehicleFiles.map((m) => m.file).toList(),
+        vehicleCapturedAts: vehicleFiles
+            .map((m) => m.capturedAt)
+            .whereType<DateTime>()
+            .map(CaptureTime.toOffsetIso)
+            .toList(),
+        nav: nav,
+      );
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _snack(offlineQueuedMessage);
+      Navigator.of(context).pop(true);
+    }
 
     setState(() => _busy = true);
+    if (!await OfflineUploads.instance.isOnline()) {
+      await queueEntireProofOffline();
+      return;
+    }
+
     try {
       // 1) Save each material quantity only (no per-material media)
       for (final line in _selectedMaterials) {
@@ -801,17 +928,7 @@ class _MultiMaterialSiteProofScreenState
       }
 
       // 2) Delivery-level common fields
-      final fields = MultiMaterialCommonFields(
-        measurement: _measurementController.text.trim(),
-        measurementUnit: _storedMeasurementUnit(),
-        siteComment: _siteCommentController.text.trim(),
-        vehicleNumber: normalizedVehicle,
-        vehicleType: _vehicleType,
-        driverName: _driverNameController.text.trim(),
-        driverPhone: _driverPhoneController.text.trim(),
-        vehicleComment: _vehicleCommentController.text.trim(),
-      );
-      await _service.saveCommon(itemRunId: _itemRunId, fields: fields);
+      await _service.saveCommon(itemRunId: _itemRunId, fields: commonFields);
 
       // Let in-flight autosave uploads finish so nothing goes up twice.
       await Future.wait([
@@ -867,8 +984,16 @@ class _MultiMaterialSiteProofScreenState
         _submitResult = result;
       });
       await _showSubmitConfirmationAndExit(result);
+    } on OfflineUploadQueued {
+      await queueEntireProofOffline();
     } catch (e) {
       if (!mounted) return;
+      if (isConnectionError(e) ||
+          offlineIsNetworkFailure(e) ||
+          !(await OfflineUploads.instance.isOnline())) {
+        await queueEntireProofOffline();
+        return;
+      }
       setState(() => _busy = false);
       _snack(userFacingError(e), error: true);
     }
@@ -1389,8 +1514,10 @@ class _MultiMaterialSiteProofScreenState
     }
   }
 
-  /// Uploads right away; submit later skips files the server already has.
+  /// Uploads right away when online; offline keeps media local so submit
+  /// bundles everything into one atomic offline queue group.
   void _startUpload(_LocalMedia media, {required bool vehicle}) {
+    if (!OfflineUploads.instance.online) return;
     media.uploading = vehicle
         ? _uploadVehicleMediaNow([media])
         : _uploadDeliveryMediaNow([media]);
@@ -1744,6 +1871,42 @@ class _MultiMaterialSiteProofScreenState
     }
   }
 
+  Widget _buildOfflineNoticeBanner() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF8A5A00).withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: const Color(0xFFD97706).withValues(alpha: 0.55),
+        ),
+      ),
+      child: const Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.wifi_off_rounded,
+            size: 18,
+            color: Color(0xFFFBBF24),
+          ),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Offline mode — fill in details and capture photos/videos. '
+              'Everything will upload and submit automatically when network returns.',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ─── STEP 1: select + quantity ───────────────────────────────────────────
 
   Widget _buildSelectPhase() {
@@ -1754,6 +1917,7 @@ class _MultiMaterialSiteProofScreenState
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             children: [
+              if (_offlineMode) _buildOfflineNoticeBanner(),
               if (_subtitle.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
@@ -2011,6 +2175,7 @@ class _MultiMaterialSiteProofScreenState
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             children: [
+              if (_offlineMode) _buildOfflineNoticeBanner(),
               Text(
                 'Evidence & delivery details',
                 style: TextStyle(

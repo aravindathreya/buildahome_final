@@ -86,10 +86,17 @@ class _ViewAllTasksScreenState extends State<ViewAllTasksScreen> {
       final isClient = role == 'Client';
 
       final provider = DataProvider();
+      if (_tasks.isEmpty) {
+        await provider.hydrateUserTasksFromCache(
+          projectId: projectId,
+          applyProjectId: isClient,
+        );
+      }
       if (provider.cachedUserTasks.isNotEmpty && _tasks.isEmpty) {
         if (mounted) {
           setState(() {
             _tasks = List<dynamic>.from(provider.cachedUserTasks);
+            _isLoading = false;
           });
         }
       }
